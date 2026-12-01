@@ -1,0 +1,571 @@
+"""The interactive design canvas.
+
+Drawing is split into layers that can be rebuilt independently:
+  couplings – lines (and optional value labels) between cores
+  cores     – core markers / circles and their numbers
+  overlay   – selection, hover and the rubber band of the coupling tool
+  moving    – the core being dragged, drawn on top of a cached background
+"""
+
+from __future__ import annotations
+
+from tkinter import ttk
+
+import numpy as np
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.collections import LineCollection
+from matplotlib.figure import Figure
+from matplotlib.ticker import AutoLocator, MultipleLocator, NullLocator
+
+from .. import physics, plotting
+from .selection import Selection
+
+CORE_SIZE_PT = 22  # diameter of a core marker in topology mode [points]
+HIT_PX = 6  # extra click tolerance around cores and couplings [pixels]
+DRAG_THRESHOLD_PX = 3  # movement needed before a click becomes a drag
+MAX_VALUE_LABELS = 80  # coupling values are hidden above this many couplings
+MAX_CORE_LABELS = 200  # core numbers are hidden above this many cores
+ZOOM_STEP = 1.2
+
+HOVER = "#9dc8f7"
+
+
+class DesignCanvas(ttk.Frame):
+    def __init__(self, parent, app):
+        super().__init__(parent)
+        self.app = app
+        self.figure = Figure(figsize=(7, 7))
+        self.ax = self.figure.add_axes([0, 0, 1, 1])
+        self.canvas = FigureCanvasTkAgg(self.figure, master=self)
+        self.widget = self.canvas.get_tk_widget()
+        self.widget.configure(highlightthickness=0, takefocus=True)
+        self.widget.pack(fill="both", expand=True)
+
+        self.layers: dict[str, list] = {"couplings": [], "cores": [], "overlay": [], "moving": []}
+        self._mode_drawn = None
+        self._background = None  # canvas snapshot used while dragging
+
+        self._drag = None  # dict while a core is being dragged
+        self._pan = None  # dict while the view is being panned
+        self.pending_core: int | None = None  # first core picked by the coupling tool
+        self._hover: Selection | None = None
+        self._last_hit: Selection | None = None  # for double-click detection
+        self._cursor = None  # last cursor position in data coordinates
+
+        for name, handler in (
+            ("button_press_event", self._on_press),
+            ("button_release_event", self._on_release),
+            ("motion_notify_event", self._on_motion),
+            ("scroll_event", self._on_scroll),
+            ("figure_leave_event", self._on_leave),
+        ):
+            self.canvas.mpl_connect(name, handler)
+
+    # ── Public API ───────────────────────────────────────────────────────────
+
+    @property
+    def design(self):
+        return self.app.design
+
+    def redraw(self) -> None:
+        """Rebuild every layer (after anything other than a drag changed)."""
+        if self._mode_drawn != self.design.mode:
+            self._style_axes()
+        self._draw_couplings()
+        self._draw_cores()
+        self._draw_overlay()
+        self.canvas.draw_idle()
+
+    def fit_view(self) -> None:
+        xy = self.design.positions()
+        if self.design.is_geometry:
+            radius = max((c.radius_um for c in self.design.cores), default=5.0)
+            pad = 3 * radius + 0.3 * self.design.pitch
+        else:
+            pad = 0.7 * self.design.pitch
+        if len(xy) == 0:
+            pad = 2 * self.design.pitch
+        plotting.frame(self.ax, xy, pad, fill=True)
+        self.redraw()
+
+    def cancel_pending(self) -> None:
+        if self.pending_core is not None:
+            self.pending_core = None
+            self._draw_overlay()
+            self.canvas.draw_idle()
+
+    def export(self, path: str) -> None:
+        hover, self._hover = self._hover, None
+        self._draw_overlay()
+        self.figure.savefig(path)
+        self._hover = hover
+
+    # ── Axes styling ─────────────────────────────────────────────────────────
+
+    def _style_axes(self) -> None:
+        geometry = self.design.is_geometry
+        ax = self.ax
+        ax.set_position([0.075, 0.065, 0.905, 0.915] if geometry else [0.005, 0.005, 0.99, 0.99])
+        ax.set_aspect("equal", adjustable="datalim")
+        ax.set_xlabel("x (µm)" if geometry else "")
+        ax.set_ylabel("y (µm)" if geometry else "")
+        for spine in ax.spines.values():
+            spine.set_visible(geometry)
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        self._mode_drawn = self.design.mode
+        self.update_grid()
+
+    def update_grid(self) -> None:
+        """Ticks in µm for geometry mode; a light grid when snapping is on."""
+        ax = self.ax
+        snap = self.app.view.snap.get()
+        step = self.snap_step()
+        for axis in (ax.xaxis, ax.yaxis):
+            if snap:
+                axis.set_major_locator(MultipleLocator(step))
+            elif self.design.is_geometry:
+                axis.set_major_locator(AutoLocator())
+            else:
+                axis.set_major_locator(NullLocator())
+        show_labels = self.design.is_geometry and not snap
+        ax.tick_params(
+            length=0 if not show_labels else 3.5, labelbottom=show_labels, labelleft=show_labels
+        )
+        ax.grid(snap or self.design.is_geometry)
+        self.canvas.draw_idle()
+
+    def snap_step(self) -> float:
+        return self.design.pitch / 2
+
+    # ── Layers ───────────────────────────────────────────────────────────────
+
+    def _clear(self, layer: str) -> None:
+        for artist in self.layers[layer]:
+            artist.remove()
+        self.layers[layer] = []
+
+    def _draw_couplings(self, exclude: int | None = None) -> None:
+        """Coupling lines and values, optionally leaving out those of one core."""
+        self._clear("couplings")
+        pairs = self.app.display_pairs()
+        label_mode = self._value_label_mode(pairs)
+        shown = [p for p in pairs if exclude not in p[:2]]
+        self.layers["couplings"] = self._coupling_artists(shown, label_mode == "each")
+        if label_mode == "note":
+            unit = " 1/m" if self.design.is_geometry else ""
+            note = self.ax.text(
+                0.01,
+                0.01,
+                f"All couplings: κ = {pairs[0][2]:.3g}{unit}",
+                transform=self.ax.transAxes,
+                fontsize=9,
+                color=plotting.TEXT_SECONDARY,
+                bbox=dict(boxstyle="round,pad=0.3", fc="white", ec="none", alpha=0.9),
+                zorder=6,
+            )
+            self.layers["couplings"].append(note)
+
+    def _value_label_mode(self, pairs) -> str | None:
+        """'each' to label every coupling, 'note' for one note when all are equal."""
+        if not pairs or not self.app.view.show_values.get():
+            return None
+        values = np.array([k for *_, k in pairs])
+        if np.allclose(values, values[0], rtol=1e-9, atol=0):
+            return "note"
+        return "each" if len(pairs) <= MAX_VALUE_LABELS else None
+
+    def _coupling_artists(self, pairs, labels: bool) -> list:
+        if not pairs:
+            return []
+        xy = self.design.positions()
+        values = np.array([k for *_, k in pairs])
+        scale = max((abs(k) for *_, k in self.app.display_pairs()), default=1.0)
+        strength = np.abs(values) / max(scale, 1e-300)
+        lines = LineCollection(
+            [(xy[i], xy[j]) for i, j, _ in pairs],
+            linewidths=1.2 + 2.8 * strength,
+            colors=plotting.COUPLING,
+            linestyles=["solid" if k >= 0 else (0, (4, 3)) for k in values],
+            alpha=0.45 + 0.55 * strength if self.design.is_geometry else 0.9,
+            capstyle="round",
+            zorder=1,
+        )
+        self.ax.add_collection(lines)
+        artists = [lines]
+        if labels:
+            for (i, j, k), s in zip(pairs, strength):
+                x, y = (xy[i] + xy[j]) / 2
+                faint = self.design.is_geometry and s < 0.5
+                text = self.ax.text(
+                    x,
+                    y,
+                    f"{k:.3g}",
+                    ha="center",
+                    va="center",
+                    fontsize=8,
+                    color=plotting.TEXT_SECONDARY if faint else plotting.TEXT,
+                    bbox=dict(boxstyle="round,pad=0.2", fc="white", ec="none", alpha=0.85),
+                    zorder=5,
+                )
+                artists.append(text)
+        return artists
+
+    def _draw_cores(self, exclude: int | None = None) -> None:
+        """Core markers and numbers, optionally leaving out one core."""
+        self._clear("cores")
+        if self.design.n_cores == 0:
+            hint = self.ax.text(
+                0.5,
+                0.5,
+                "Click to add cores, or use Generate lattice… (Ctrl+L)",
+                transform=self.ax.transAxes,
+                ha="center",
+                va="center",
+                color=plotting.TEXT_SECONDARY,
+                fontsize=11,
+            )
+            self.layers["cores"].append(hint)
+            return
+        indices = [i for i in range(self.design.n_cores) if i != exclude]
+        self.layers["cores"] = self._core_artists(indices)
+
+    def _core_artists(self, indices: list[int]) -> list:
+        """Markers (topology) or true-size circles with mode-field halos (geometry)."""
+        if not indices:
+            return []
+        xy = self.design.positions()[indices]
+        if self.design.is_geometry:
+            artists = self._geometry_cores(indices, xy)
+        else:
+            artists = [
+                self.ax.scatter(
+                    xy[:, 0],
+                    xy[:, 1],
+                    s=CORE_SIZE_PT**2,
+                    c=plotting.CORE,
+                    edgecolors="white",
+                    linewidths=1.5,
+                    zorder=3,
+                )
+            ]
+        if self.app.view.show_labels.get() and self.design.n_cores <= MAX_CORE_LABELS:
+            for i, (x, y) in zip(indices, xy):
+                text = self.ax.text(
+                    x,
+                    y,
+                    str(i),
+                    ha="center",
+                    va="center",
+                    fontsize=8.5,
+                    color="white",
+                    fontweight="bold",
+                    zorder=4,
+                )
+                artists.append(text)
+        return artists
+
+    def _geometry_cores(self, indices: list[int], xy: np.ndarray) -> list:
+        design = self.design
+        cores = [design.cores[i] for i in indices]
+        all_n = np.array([c.n_core for c in design.cores])
+        if np.ptp(all_n) > 0:  # colour by refractive index when cores differ
+            shade = 0.45 + 0.5 * (np.array([c.n_core for c in cores]) - all_n.min()) / np.ptp(all_n)
+            fill = plotting.POWER_CMAP(shade)
+        else:
+            fill = plotting.CORE
+        overlapping = {i for pair in physics.overlapping_pairs(design) for i in pair}
+        circles = plotting.circles(
+            self.ax,
+            xy,
+            [c.radius_um for c in cores],
+            facecolors=fill,
+            edgecolors=[
+                plotting.WARNING if i in overlapping else plotting.CORE_EDGE for i in indices
+            ],
+            linewidths=[2.0 if i in overlapping else 1.2 for i in indices],
+            zorder=3,
+        )
+        halos = plotting.circles(
+            self.ax,
+            xy,
+            [physics.core_mode(c, design.geometry).mode_field_radius_um for c in cores],
+            facecolors="none",
+            edgecolors=plotting.CORE,
+            linewidths=0.8,
+            linestyles=(0, (3, 3)),
+            alpha=0.5,
+            zorder=2,
+        )
+        return [circles, halos]
+
+    def _draw_overlay(self) -> None:
+        """Hover first, then selection on top, then the coupling tool's rubber band."""
+        self._clear("overlay")
+        selected = self.app.selection
+        pending = Selection.core(self.pending_core) if self.pending_core is not None else None
+        artists = []
+        if self._hover is not None and self._hover not in (selected, pending):
+            artists += self._highlight(self._hover, HOVER, 2.0)
+        for item in (selected, pending):
+            if item is not None:
+                artists += self._highlight(item, plotting.SELECTION, 2.4)
+        if pending is not None and self._cursor is not None:
+            x0, y0 = self.design.positions()[self.pending_core]
+            artists += self.ax.plot(
+                [x0, self._cursor[0]],
+                [y0, self._cursor[1]],
+                color=plotting.SELECTION,
+                lw=1.5,
+                ls=(0, (4, 3)),
+                zorder=2,
+            )
+        self.layers["overlay"] = artists
+
+    def _highlight(self, selection: Selection, color: str, width: float) -> list:
+        xy = self.design.positions()
+        if selection.is_core:
+            if selection.key >= len(xy):
+                return []
+            if self.design.is_geometry:
+                radius = self.design.cores[selection.key].radius_um * 1.25
+                ring = plotting.circles(
+                    self.ax,
+                    xy[[selection.key]],
+                    radius,
+                    facecolors="none",
+                    edgecolors=color,
+                    linewidths=width,
+                    zorder=3.5,
+                )
+            else:
+                ring = self.ax.scatter(
+                    *xy[selection.key],
+                    s=(CORE_SIZE_PT + 9) ** 2,
+                    facecolors="none",
+                    edgecolors=color,
+                    linewidths=width,
+                    zorder=3.5,
+                )
+            return [ring]
+        i, j = selection.key
+        if max(i, j) >= len(xy):
+            return []
+        return self.ax.plot(
+            *xy[[i, j]].T, color=color, lw=6, alpha=0.6, solid_capstyle="round", zorder=0.9
+        )
+
+    # ── Dragging ─────────────────────────────────────────────────────────────
+    # The canvas is drawn once without the dragged core ("background"); while
+    # the mouse moves only that core, its couplings and its ring are redrawn
+    # on top ("blitting"), so dragging stays smooth with hundreds of cores.
+
+    def _start_drag(self, index: int) -> None:
+        self._draw_couplings(exclude=index)
+        self._draw_cores(exclude=index)
+        self._clear("overlay")
+        self._hover = None
+        self.canvas.draw()
+        self._background = self.canvas.copy_from_bbox(self.ax.bbox)
+
+    def update_positions(self) -> None:
+        """Redraw the dragged core at its new position (called on every mouse move)."""
+        if self._drag is None or self._background is None:
+            self.redraw()
+            return
+        index = self._drag["index"]
+        self._clear("moving")
+        pairs = [p for p in self.app.display_pairs() if index in p[:2]]
+        each = self._value_label_mode(self.app.display_pairs()) == "each"
+        artists = self._coupling_artists(pairs, each) + self._core_artists([index])
+        if self.app.selection == Selection.core(index):
+            artists += self._highlight(self.app.selection, plotting.SELECTION, 2.4)
+        self.layers["moving"] = artists
+        self.canvas.restore_region(self._background)
+        for artist in artists:
+            artist.set_animated(True)
+            self.ax.draw_artist(artist)
+        self.canvas.blit(self.ax.bbox)
+
+    def _end_drag(self) -> None:
+        self._clear("moving")
+        self._background = None
+
+    # ── Hit testing ──────────────────────────────────────────────────────────
+
+    def hit(self, event) -> Selection | None:
+        """The core or coupling under the mouse, if any."""
+        xy = self.design.positions()
+        if len(xy) == 0:
+            return None
+        px = self.ax.transData.transform(xy)
+        d = np.hypot(px[:, 0] - event.x, px[:, 1] - event.y)
+        if self.design.is_geometry:
+            scale = self.ax.transData.transform((1, 0))[0] - self.ax.transData.transform((0, 0))[0]
+            radius = np.array([c.radius_um for c in self.design.cores]) * scale
+        else:
+            radius = np.full(len(xy), CORE_SIZE_PT / 2 * self.figure.dpi / 72)
+        inside = d <= np.maximum(radius, 4) + HIT_PX
+        if inside.any():
+            return Selection.core(int(np.argmin(np.where(inside, d, np.inf))))
+
+        pairs = self.app.display_pairs()
+        if not pairs:
+            return None
+        ij = np.array([(i, j) for i, j, _ in pairs])
+        a, b = px[ij[:, 0]], px[ij[:, 1]]
+        ab = b - a
+        p = np.array([event.x, event.y])
+        t = np.clip(((p - a) * ab).sum(1) / np.maximum((ab * ab).sum(1), 1e-12), 0, 1)
+        dist = np.hypot(*(a + t[:, None] * ab - p).T)
+        best = int(np.argmin(dist))
+        if dist[best] <= HIT_PX:
+            return Selection.coupling(*ij[best])
+        return None
+
+    # ── Mouse handling ───────────────────────────────────────────────────────
+
+    def _snapped(self, x: float, y: float) -> tuple[float, float]:
+        if self.app.view.snap.get():
+            step = self.snap_step()
+            return round(x / step) * step, round(y / step) * step
+        return x, y
+
+    def _on_press(self, event) -> None:
+        if event.inaxes is not self.ax:
+            return
+        self.widget.focus_set()
+        if event.button in (2, 3):
+            self._pan = {
+                "x": event.x,
+                "y": event.y,
+                "xlim": self.ax.get_xlim(),
+                "ylim": self.ax.get_ylim(),
+            }
+            self.widget.configure(cursor="fleur")
+            return
+        if event.button != 1:
+            return
+
+        hit, tool = self.hit(event), self.app.tool.get()
+        # Tk reports two quick clicks as a double-click even when they are far
+        # apart, so only treat it as one when both clicks hit the same item.
+        if event.dblclick and hit is not None and hit == self._last_hit:
+            self.app.select(hit)
+            self.app.focus_properties()
+            return
+        self._last_hit = hit
+        if tool == "delete":
+            if hit is not None:
+                self.app.delete(hit)
+            return
+        if tool == "coupling":
+            self._coupling_click(hit)
+            return
+        if hit is not None:
+            self.app.select(hit)
+            if hit.is_core:
+                core = self.design.cores[hit.key]
+                self._drag = {
+                    "index": hit.key,
+                    "moved": False,
+                    "x": event.x,
+                    "y": event.y,
+                    "offset": (core.x - event.xdata, core.y - event.ydata),
+                }
+        elif tool == "core":
+            self.app.add_core(*self._snapped(event.xdata, event.ydata))
+        else:
+            self.app.select(None)
+
+    def _coupling_click(self, hit: Selection | None) -> None:
+        if hit is None or not hit.is_core:
+            self.pending_core = None
+            self.app.select(hit)
+            return
+        if self.pending_core is None or self.pending_core == hit.key:
+            # First click picks the core (a second click on it cancels).
+            self.pending_core = None if self.pending_core == hit.key else hit.key
+            self.app.select(hit if self.pending_core is not None else None)
+            self.app.set_hint()
+            return
+        first, self.pending_core = self.pending_core, None
+        self.app.add_coupling(first, hit.key)
+
+    def _on_motion(self, event) -> None:
+        if self._pan is not None:
+            self._pan_to(event)
+            return
+        if event.inaxes is not self.ax:
+            return
+        self._cursor = (event.xdata, event.ydata)
+        self.app.show_position(event.xdata, event.ydata)
+
+        if self._drag is not None:
+            drag = self._drag
+            if not drag["moved"]:
+                if np.hypot(event.x - drag["x"], event.y - drag["y"]) < DRAG_THRESHOLD_PX:
+                    return
+                self.app.record()
+                drag["moved"] = True
+                self._start_drag(drag["index"])
+            dx, dy = drag["offset"]
+            self.design.move_core(drag["index"], *self._snapped(event.xdata + dx, event.ydata + dy))
+            self.app.changed(live=True)
+            return
+
+        hover = self.hit(event)
+        if hover != self._hover or self.pending_core is not None:
+            self._hover = hover
+            self.widget.configure(cursor="hand2" if hover else self._tool_cursor())
+            self._draw_overlay()
+            self.canvas.draw_idle()
+
+    def _on_release(self, event) -> None:
+        if self._pan is not None:
+            self._pan = None
+            self.widget.configure(cursor=self._tool_cursor())
+            self.update_grid()
+        if self._drag is not None:
+            moved = self._drag["moved"]
+            self._drag = None
+            if moved:
+                self._end_drag()
+                self.app.changed()
+
+    def _on_leave(self, _event) -> None:
+        self._cursor = None
+        if self._hover is not None:
+            self._hover = None
+            self._draw_overlay()
+            self.canvas.draw_idle()
+        self.app.show_position(None, None)
+
+    def _on_scroll(self, event) -> None:
+        if event.inaxes is not self.ax:
+            return
+        factor = 1 / ZOOM_STEP if event.button == "up" else ZOOM_STEP
+        x, y = event.xdata, event.ydata
+        x0, x1 = self.ax.get_xlim()
+        y0, y1 = self.ax.get_ylim()
+        self.ax.set_xlim(x + (x0 - x) * factor, x + (x1 - x) * factor)
+        self.ax.set_ylim(y + (y0 - y) * factor, y + (y1 - y) * factor)
+        self.update_grid()
+
+    def _pan_to(self, event) -> None:
+        pan = self._pan
+        (x0, x1), (y0, y1) = pan["xlim"], pan["ylim"]
+        bbox = self.ax.bbox
+        dx = (event.x - pan["x"]) * (x1 - x0) / bbox.width
+        dy = (event.y - pan["y"]) * (y1 - y0) / bbox.height
+        self.ax.set_xlim(x0 - dx, x1 - dx)
+        self.ax.set_ylim(y0 - dy, y1 - dy)
+        self.canvas.draw_idle()
+
+    def _tool_cursor(self) -> str:
+        return {"core": "crosshair", "coupling": "tcross", "delete": "X_cursor"}.get(
+            self.app.tool.get(), "arrow"
+        )
+
+    def refresh_cursor(self) -> None:
+        self.widget.configure(cursor=self._tool_cursor())

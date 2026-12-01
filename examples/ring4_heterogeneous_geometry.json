@@ -1,0 +1,61 @@
+{
+  "format_version": 1,
+  "mode": "geometry",
+  "default_coupling": 1.0,
+  "geometry": {
+    "n_cladding": 1.444,
+    "wavelength_um": 1.55,
+    "default_radius_um": 4.5,
+    "default_n_core": 1.45,
+    "default_pitch_um": 25.0,
+    "display_threshold": 0.02
+  },
+  "cores": [
+    {
+      "x": 15.556349186104047,
+      "y": 0.0,
+      "radius_um": 4.5,
+      "n_core": 1.450005
+    },
+    {
+      "x": 9.525516618590428e-16,
+      "y": 15.556349186104047,
+      "radius_um": 4.5,
+      "n_core": 1.45
+    },
+    {
+      "x": -15.556349186104047,
+      "y": 1.9051033237180856e-15,
+      "radius_um": 4.5,
+      "n_core": 1.45
+    },
+    {
+      "x": -2.857654985577128e-15,
+      "y": -15.556349186104047,
+      "radius_um": 4.5,
+      "n_core": 1.45
+    }
+  ],
+  "couplings": [
+    [
+      0,
+      1,
+      1.0
+    ],
+    [
+      0,
+      3,
+      1.0
+    ],
+    [
+      1,
+      2,
+      1.0
+    ],
+    [
+      2,
+      3,
+      1.0
+    ]
+  ]
+}

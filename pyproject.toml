@@ -1,0 +1,33 @@
+[project]
+name = "mcf-builder"
+version = "2.0.0"
+description = "Interactive GUI for building and analysing multicore fibres"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "matplotlib>=3.10",
+    "sv-ttk>=2.6",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff"]
+
+[project.scripts]
+mcf-builder = "mcf_builder.ui.app:main"
+
+[tool.setuptools]
+packages = ["mcf_builder", "mcf_builder.ui"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "I", "UP"]
+ignore = ["B905"]  # zip() without strict=
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
