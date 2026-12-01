@@ -5,6 +5,7 @@ from __future__ import annotations
 import tkinter as tk
 from collections.abc import Callable
 from tkinter import ttk
+from types import SimpleNamespace
 
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
@@ -134,6 +135,37 @@ def positive(value: float) -> str | None:
     return None if value > 0 else "The value must be positive."
 
 
+def fit_figure_to_widget(canvas: FigureCanvasTkAgg) -> None:
+    """Make the figure exactly as large as the Tk widget that shows it.
+
+    On Windows with display scaling, Matplotlib rescales the figure when the
+    window first appears but can use a stale widget size, so the drawing is
+    clipped until the window is resized. Re-syncing after layout fixes that.
+    """
+    widget = canvas.get_tk_widget()
+    if not widget.winfo_exists():
+        return
+    width, height = widget.winfo_width(), widget.winfo_height()
+    if width > 1 and height > 1 and (width, height) != canvas.get_width_height(physical=True):
+        canvas.resize(SimpleNamespace(width=width, height=height))
+
+
+def keep_figure_fitted(canvas: FigureCanvasTkAgg, on_fitted: Callable | None = None) -> None:
+    """Re-sync the figure size whenever its widget is shown (see fit_figure_to_widget)."""
+    widget = canvas.get_tk_widget()
+
+    def sync():
+        fit_figure_to_widget(canvas)
+        if on_fitted is not None:
+            on_fitted()
+
+    def on_map(_event):
+        widget.after_idle(sync)  # once the window has its final layout
+        widget.after(250, sync)  # and again in case the window manager was slow
+
+    widget.bind("<Map>", on_map, add="+")
+
+
 class FigurePanel(ttk.Frame):
     """A Matplotlib Figure embedded in a Tk frame."""
 
@@ -142,6 +174,7 @@ class FigurePanel(ttk.Frame):
         self.figure = Figure(figsize=figsize, **figure_kwargs)
         self.canvas = FigureCanvasTkAgg(self.figure, master=self)
         self.canvas.get_tk_widget().pack(fill="both", expand=True)
+        keep_figure_fitted(self.canvas)
 
     def draw(self) -> None:
         self.canvas.draw_idle()

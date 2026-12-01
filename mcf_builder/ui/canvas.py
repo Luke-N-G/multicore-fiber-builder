@@ -19,6 +19,7 @@ from matplotlib.ticker import AutoLocator, MultipleLocator, NullLocator
 
 from .. import physics, plotting
 from .selection import Selection
+from .widgets import keep_figure_fitted
 
 CORE_SIZE_PT = 22  # diameter of a core marker in topology mode [points]
 HIT_PX = 6  # extra click tolerance around cores and couplings [pixels]
@@ -40,6 +41,8 @@ class DesignCanvas(ttk.Frame):
         self.widget = self.canvas.get_tk_widget()
         self.widget.configure(highlightthickness=0, takefocus=True)
         self.widget.pack(fill="both", expand=True)
+        self._fitted_once = False
+        keep_figure_fitted(self.canvas, on_fitted=self._first_fit)
 
         self.layers: dict[str, list] = {"couplings": [], "cores": [], "overlay": [], "moving": []}
         self._mode_drawn = None
@@ -87,6 +90,12 @@ class DesignCanvas(ttk.Frame):
             pad = 2 * self.design.pitch
         plotting.frame(self.ax, xy, pad, fill=True)
         self.redraw()
+
+    def _first_fit(self) -> None:
+        """Fit the view once the window has its real size (see keep_figure_fitted)."""
+        if not self._fitted_once:
+            self._fitted_once = True
+            self.fit_view()
 
     def cancel_pending(self) -> None:
         if self.pending_core is not None:
