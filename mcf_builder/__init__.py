@@ -12,4 +12,4 @@ plotting.py   Shared Matplotlib drawing so every window looks the same
 ui/           Tkinter windows and widgets
 """
 
-__version__ = "2.2.0"
+__version__ = "2.2.1"

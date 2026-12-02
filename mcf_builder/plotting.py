@@ -16,7 +16,7 @@ from functools import lru_cache
 
 import matplotlib as mpl
 import numpy as np
-from matplotlib import font_manager, patheffects
+from matplotlib import font_manager
 from matplotlib.collections import EllipseCollection, LineCollection, PathCollection
 from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.lines import Line2D
@@ -54,7 +54,6 @@ DIVERGING_CMAP = LinearSegmentedColormap.from_list(
     "diverging", ["#0f4a96", "#519ced", ZERO, "#f08080", "#b3261e"]
 )
 
-LABEL_HALO = [patheffects.withStroke(linewidth=2.5, foreground="white")]
 MAX_LABELLED_CORES = 40
 
 
@@ -146,24 +145,21 @@ def frame(ax, xy: np.ndarray, pad: float, fill: bool = False) -> None:
 
 
 def label_cores(ax, xy: np.ndarray, *, size: float = 8, color: str = TEXT) -> list:
-    """Core numbers with a white halo so they read on any fill."""
+    """Core numbers with a white halo so they read on any fill.
+
+    Two collections (halo and numbers), so they stay quick to redraw during
+    animations even in large windows.
+    """
     if len(xy) > MAX_LABELLED_CORES:
         return []
-    return [
-        ax.text(
-            x,
-            y,
-            str(i),
-            ha="center",
-            va="center",
-            fontsize=size,
-            color=color,
-            fontweight="bold",
-            path_effects=LABEL_HALO,
-            zorder=6,
-        )
-        for i, (x, y) in enumerate(xy)
-    ]
+    numbers = range(len(xy))
+    halo = number_labels(
+        ax, xy, numbers, size=size, facecolors="white", edgecolors="white", linewidths=2.5
+    )
+    text = number_labels(ax, xy, numbers, size=size, facecolors=color, linewidths=0)
+    halo.set_zorder(6)
+    text.set_zorder(6.1)
+    return [halo, text]
 
 
 @lru_cache(maxsize=4096)
@@ -328,8 +324,8 @@ def relocate(drawing: FieldDrawing, ax, xy: np.ndarray, pairs) -> None:
     drawing.max_radius = 0.45 * nearest_spacing(xy)
     drawing.cores.set_offsets(xy)
     drawing.couplings.set_segments([(xy[i], xy[j]) for i, j, *_ in pairs])
-    for label, position in zip(drawing.labels, xy):
-        label.set_position(position)
+    for labels in drawing.labels:
+        labels.set_offsets(xy)
     frame(ax, xy, pad=1.1 * drawing.max_radius)
 
 

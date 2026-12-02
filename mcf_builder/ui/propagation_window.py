@@ -21,7 +21,7 @@ import numpy as np
 from matplotlib.collections import LineCollection
 from matplotlib.lines import Line2D
 from matplotlib.ticker import MaxNLocator
-from matplotlib.transforms import blended_transform_factory
+from matplotlib.transforms import Bbox, blended_transform_factory
 
 from .. import physics, plotting, pulses
 from . import theme
@@ -104,6 +104,9 @@ class PropagationWindow(AnalysisWindow):
         self._run_job = None
         self._moving_slider = False
         self._background = None  # cached figure without the animated artists
+        self._shown_regions: list = []  # screen regions painted by the last frame
+        self._play_position = 0.0  # fractional frame while playing
+        self._play_clock = 0.0
         self._animated: list = []
         self._sampling = None  # field-picture sampling for the current design
         self.worker = Worker(self)
@@ -815,6 +818,7 @@ class PropagationWindow(AnalysisWindow):
             cmap=plotting.POWER_CMAP,
             vmin=limits[0],
             vmax=limits[1],
+            interpolation=self._heatmap_interpolation(),
         )
         gap = lane_gap(self.n)
         self.heat_gaps = []
@@ -858,9 +862,15 @@ class PropagationWindow(AnalysisWindow):
             return data, (LOG_FLOOR_DB, 0), "dB below peak"
         return self.power, (0, peak), self.power_label
 
+    def _heatmap_interpolation(self) -> str:
+        """Plain pixels while every z sample gets a pixel (much faster in large windows);
+        smoothing only when samples have to be averaged."""
+        return "nearest" if len(self.z) <= self.ax_power.bbox.width else "antialiased"
+
     def _update_heatmap(self) -> None:
         data, limits, _ = self._heatmap_data()
         self.heat_image.set_data(data)
+        self.heat_image.set_interpolation(self._heatmap_interpolation())
         self.heat_image.set_extent((0, self.length, self.n - 0.5, -0.5))
         self.heat_image.set_clim(*limits)
         for bar in self.heat_gaps:
@@ -964,11 +974,18 @@ class PropagationWindow(AnalysisWindow):
         """After a normal redraw: remember the background, then paint the frame."""
         canvas = self.plot.canvas
         self._background = canvas.copy_from_bbox(self.plot.figure.bbox)
+        self._shown_regions = []
         for artist in self._animated:
             self.plot.figure.draw_artist(artist)
         canvas.blit(self.plot.figure.bbox)
 
     def _blit(self) -> None:
+        """Paint the animated artists over the cached background.
+
+        Only the regions that change are sent to the screen (the cursor strips,
+        the cross-section and the z label): copying the whole figure to the
+        window is what makes playback slow in large or full-screen windows.
+        """
         canvas = self.plot.canvas
         if self._background is None:
             self.plot.draw()
@@ -976,7 +993,29 @@ class PropagationWindow(AnalysisWindow):
         canvas.restore_region(self._background)
         for artist in self._animated:
             self.plot.figure.draw_artist(artist)
-        canvas.blit(self.plot.figure.bbox)
+        regions = self._changed_regions()
+        # Each region also covers what the previous frame painted there (an old
+        # cursor or z label must be erased); few, larger blits are faster than many.
+        for k, region in enumerate(regions):
+            if k < len(self._shown_regions):
+                region = Bbox.union([region, self._shown_regions[k]])
+            canvas.blit(region)
+        self._shown_regions = regions
+
+    def _changed_regions(self) -> list:
+        """Screen boxes whose content changes between frames, in a fixed order."""
+        renderer = self.plot.canvas.get_renderer()
+        cross = Bbox.union([self.ax_cross.bbox, self.z_text.get_window_extent(renderer)])
+        if self.view.get() == "pulses":
+            left = self.ax_power.bbox
+        else:  # only the z cursor moves on the left
+            left = self.cursor.get_window_extent(renderer).padded(4)
+        figure_box = self.plot.figure.bbox
+        regions = []
+        for box in (cross, left):
+            box = Bbox.intersection(box.padded(2), figure_box)
+            regions.append(box if box is not None else Bbox.from_bounds(0, 0, 0, 0))
+        return regions
 
     # ── Controls that depend on the settings ─────────────────────────────────
 
@@ -1047,14 +1086,21 @@ class PropagationWindow(AnalysisWindow):
             if self.frame >= len(self.z) - 1:
                 self.frame = 0
             self.play_button.configure(text="❚❚  Pause")
+            self._play_position, self._play_clock = float(self.frame), time.perf_counter()
             self._tick()
 
     def _tick(self) -> None:
+        """Advance by the time that has passed, so slow frames do not slow the playback."""
         start = time.perf_counter()
         n = len(self.z)
-        step = max(1, round(n * SPEEDS[self.speed.get()] / (SWEEP_SECONDS * FPS)))
-        self.frame = (self.frame + step) % n
-        self._show_frame()
+        frames_per_second = n * SPEEDS[self.speed.get()] / SWEEP_SECONDS
+        self._play_position += (start - self._play_clock) * frames_per_second
+        self._play_clock = start
+        self._play_position %= n
+        frame = int(self._play_position)
+        if frame != self.frame:
+            self.frame = frame
+            self._show_frame()
         # Leave the event loop some idle time even if a frame was slow.
         elapsed_ms = 1000 * (time.perf_counter() - start)
         self._play_job = self.after(max(10, int(1000 / FPS - elapsed_ms)), self._tick)
