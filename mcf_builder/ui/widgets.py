@@ -180,5 +180,55 @@ class FigurePanel(ttk.Frame):
         self.canvas.draw_idle()
 
 
+class ScrollableFrame(ttk.Frame):
+    """A vertical strip whose `content` scrolls when it is taller than the window.
+
+    The scrollbar only appears when needed; the mouse wheel scrolls while the
+    pointer is over the strip.
+    """
+
+    def __init__(self, parent, width: int, padding=0):
+        super().__init__(parent)
+        background = ttk.Style(self).lookup("TFrame", "background") or None
+        self.canvas = tk.Canvas(
+            self, width=width, highlightthickness=0, borderwidth=0, background=background
+        )
+        self.scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.content = ttk.Frame(self.canvas, padding=padding)
+        self._window = self.canvas.create_window(0, 0, window=self.content, anchor="nw")
+        self.content.bind("<Configure>", self._layout)
+        self.canvas.bind("<Configure>", self._layout)
+        self.bind("<Enter>", lambda e: self._bind_wheel(True))
+        self.bind("<Leave>", lambda e: self._bind_wheel(False))
+
+    def _layout(self, _event=None) -> None:
+        self.canvas.itemconfigure(self._window, width=self.canvas.winfo_width())
+        self.canvas.configure(scrollregion=(0, 0, 0, self.content.winfo_reqheight()))
+        overflow = self.content.winfo_reqheight() > self.canvas.winfo_height()
+        if overflow and not self.scrollbar.winfo_ismapped():
+            self.scrollbar.pack(side="right", fill="y")
+        elif not overflow and self.scrollbar.winfo_ismapped():
+            self.scrollbar.pack_forget()
+            self.canvas.yview_moveto(0)
+
+    def _bind_wheel(self, active: bool) -> None:
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            if active:
+                self.bind_all(sequence, self._on_wheel)
+            else:
+                self.unbind_all(sequence)
+
+    def _on_wheel(self, event) -> None:
+        if not self.scrollbar.winfo_ismapped():
+            return
+        if getattr(event, "num", None) in (4, 5):
+            step = -1 if event.num == 4 else 1
+        else:
+            step = -1 if event.delta > 0 else 1
+        self.canvas.yview_scroll(step * 2, "units")
+
+
 def set_enabled(widget: tk.Widget, enabled: bool) -> None:
     widget.state(["!disabled"] if enabled else ["disabled"])

@@ -114,7 +114,10 @@ class PropagationWindow(AnalysisWindow):
             self.table.column(
                 column, width=width, anchor="e" if column != "item" else "w", stretch=False
             )
-        self.table.grid(row=2, column=0, columnspan=3, sticky="nsew")
+        self.table.grid(row=2, column=0, columnspan=2, sticky="nsew")
+        table_scroll = ttk.Scrollbar(side, orient="vertical", command=self.table.yview)
+        table_scroll.grid(row=2, column=2, sticky="ns")
+        self.table.configure(yscrollcommand=table_scroll.set)
         side.rowconfigure(2, weight=1)
         self.table.bind("<<TreeviewSelect>>", lambda e: self._on_table_select())
 

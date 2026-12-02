@@ -38,8 +38,8 @@ class SupermodeWindow(AnalysisWindow):
         )
         for column, text, width, anchor in [
             ("mode", "Mode", 56, "w"),
-            ("beta", "β", 110, "e"),
-            ("note", "", 80, "w"),
+            ("beta", "β", 100, "e"),
+            ("note", "", 100, "w"),
         ]:
             self.listing.heading(column, text=text)
             self.listing.column(column, width=width, anchor=anchor, stretch=False)

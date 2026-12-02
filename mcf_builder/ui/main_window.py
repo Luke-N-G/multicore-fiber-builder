@@ -243,7 +243,6 @@ class MainWindow:
         ttk.Separator(body, orient="vertical").grid(row=0, column=3, sticky="ns")
         self.panel = PropertiesPanel(body, self)
         self.panel.grid(row=0, column=4, sticky="ns")
-        self.panel.grid_propagate(False)
 
     def _build_statusbar(self) -> None:
         ttk.Separator(self.root).grid(row=3, column=0, sticky="ew")

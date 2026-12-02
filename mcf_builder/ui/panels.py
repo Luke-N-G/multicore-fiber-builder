@@ -7,21 +7,23 @@ from tkinter import ttk
 import numpy as np
 
 from .. import physics
-from .widgets import NumberField, positive
+from .widgets import NumberField, ScrollableFrame, Tooltip, positive
 
 WRAP = 230  # wrap length of explanatory text [pixels]
 INDEX_FMT = "{:.8g}"  # refractive indices need more digits than other fields
 
 
-class PropertiesPanel(ttk.Frame):
+class PropertiesPanel(ScrollableFrame):
+    """Scrolls when its sections do not fit the window height."""
+
     def __init__(self, parent, app):
-        super().__init__(parent, padding=(14, 12, 14, 12), width=270)
+        super().__init__(parent, width=280, padding=(14, 12, 14, 12))
         self.app = app
-        self.columnconfigure(0, weight=1)
+        self.content.columnconfigure(0, weight=1)
         self.selection_box = self._box(0)
-        ttk.Separator(self).grid(row=1, column=0, sticky="ew", pady=12)
+        ttk.Separator(self.content).grid(row=1, column=0, sticky="ew", pady=12)
         self.settings_box = self._box(2)
-        ttk.Separator(self).grid(row=3, column=0, sticky="ew", pady=12)
+        ttk.Separator(self.content).grid(row=3, column=0, sticky="ew", pady=12)
         self.summary_box = self._box(4)
 
         self.fields: dict[str, NumberField] = {}
@@ -30,7 +32,7 @@ class PropertiesPanel(ttk.Frame):
         self._settings_layout = None
 
     def _box(self, row: int) -> ttk.Frame:
-        box = ttk.Frame(self)
+        box = ttk.Frame(self.content)
         box.grid(row=row, column=0, sticky="new")
         box.columnconfigure(1, weight=1)
         return box
@@ -243,9 +245,9 @@ class PropertiesPanel(ttk.Frame):
             lambda v: self.app.edit(lambda d: setattr(d.geometry, "display_threshold", v / 100)),
             lambda v: None if 0 <= v < 100 else "Use a percentage from 0 to 100.",
         )
-        ttk.Button(
-            box, text="Apply new-core values to all cores", command=self.app.apply_defaults_to_all
-        ).grid(row=7, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        apply = ttk.Button(box, text="Apply to all cores", command=self.app.apply_defaults_to_all)
+        apply.grid(row=7, column=0, columnspan=3, sticky="w", pady=(8, 0))
+        Tooltip(apply, "Give every core the new-core radius and index above")
 
     def _check_n_cladding(self, value: float) -> str | None:
         indices = [c.n_core for c in self.design.cores] + [self.design.geometry.default_n_core]
