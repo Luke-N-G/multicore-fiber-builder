@@ -21,7 +21,7 @@ constant of a core, as a higher index would.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 
 import numpy as np
@@ -97,6 +97,29 @@ def core_mode(core: Core, settings: GeometrySettings) -> CoreMode:
     return lp01_mode(core.radius_um, core.n_core, settings.n_cladding, settings.wavelength_um)
 
 
+def lp01_profile(mode: CoreMode, radius_um: float, r_um: np.ndarray) -> np.ndarray:
+    """LP01 field at distance r from the core centre, normalised to ∫ψ² dA = 1 (in µm²)."""
+    U, W = mode.U, mode.W
+    rho = np.asarray(r_um, dtype=float) / radius_um
+    inside = j0(U * np.minimum(rho, 1.0)) / j0(U)
+    outside = k0(W * np.maximum(rho, 1.0)) / k0(W)
+    norm = np.pi * radius_um**2 * (mode.V * k1(W) / (U * k0(W))) ** 2
+    return np.where(rho < 1, inside, outside) / np.sqrt(norm)
+
+
+def field_basis(design: FiberDesign, x_um: np.ndarray, y_um: np.ndarray) -> np.ndarray:
+    """Each core's normalised LP01 field on the grid (x, y): shape (N, len(y), len(x)).
+
+    A superposition sum_i a_i * basis[i] is the transverse field of the fibre.
+    """
+    X, Y = np.meshgrid(x_um, y_um)
+    basis = np.empty((design.n_cores, len(y_um), len(x_um)))
+    for i, core in enumerate(design.cores):
+        mode = core_mode(core, design.geometry)
+        basis[i] = lp01_profile(mode, core.radius_um, np.hypot(X - core.x, Y - core.y))
+    return basis
+
+
 # ── Coupling matrix ──────────────────────────────────────────────────────────
 
 
@@ -164,6 +187,30 @@ def coupling_coefficients(positions_um: np.ndarray, cores: list[Core], settings:
     prefactor = k0_m**2 * (n1**2 - settings.n_cladding**2) / (2 * beta)
     kappa = prefactor[:, None] * overlap / np.sqrt(np.outer(norm, norm))
     return kappa, beta
+
+
+SPEED_OF_LIGHT = 299_792_458.0  # m/s
+
+
+def coupling_dispersion(design: FiberDesign) -> np.ndarray:
+    """dC/dω in ps/m: how the coupling matrix changes with optical frequency.
+
+    Its off-diagonal part is the coupling-coefficient dispersion, its diagonal
+    the group-delay difference between non-identical cores. Zero in topology
+    mode, where C has no wavelength dependence. Computed by a central
+    difference in wavelength.
+    """
+    if not design.is_geometry or design.n_cores == 0:
+        return np.zeros((design.n_cores, design.n_cores))
+    lam = design.geometry.wavelength_um
+    step = 1e-4 * lam
+    matrices = []
+    for wavelength in (lam - step, lam + step):
+        settings = replace(design.geometry, wavelength_um=wavelength)
+        matrices.append(geometry_matrix(design.positions(), design.cores, settings))
+    dC_dlambda = (matrices[1] - matrices[0]) / (2 * step * 1e-6)  # 1/m per m
+    dlambda_domega = -((lam * 1e-6) ** 2) / (2 * np.pi * SPEED_OF_LIGHT)  # m per (rad/s)
+    return dC_dlambda * dlambda_domega * 1e12  # (1/m) per (rad/ps) = ps/m
 
 
 def display_pairs(design: FiberDesign, C: np.ndarray) -> list[tuple[int, int, float]]:

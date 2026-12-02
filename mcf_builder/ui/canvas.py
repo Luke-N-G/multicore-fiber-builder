@@ -15,6 +15,7 @@ import numpy as np
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.collections import LineCollection
 from matplotlib.figure import Figure
+from matplotlib.patches import Rectangle
 from matplotlib.ticker import AutoLocator, MultipleLocator, NullLocator
 
 from .. import physics, plotting
@@ -48,7 +49,9 @@ class DesignCanvas(ttk.Frame):
         self._mode_drawn = None
         self._background = None  # canvas snapshot used while dragging
 
-        self._drag = None  # dict while a core is being dragged
+        self._drag = None  # dict while cores are being dragged
+        self._box = None  # dict while a selection box is being drawn
+        self._space_down = False
         self._pan = None  # dict while the view is being panned
         self.pending_core: int | None = None  # first core picked by the coupling tool
         self._hover: Selection | None = None
@@ -63,6 +66,8 @@ class DesignCanvas(ttk.Frame):
             ("figure_leave_event", self._on_leave),
         ):
             self.canvas.mpl_connect(name, handler)
+        self.widget.bind("<KeyPress-space>", lambda e: self._set_space(True))
+        self.widget.bind("<KeyRelease-space>", lambda e: self._set_space(False))
 
     # ── Public API ───────────────────────────────────────────────────────────
 
@@ -154,12 +159,12 @@ class DesignCanvas(ttk.Frame):
             artist.remove()
         self.layers[layer] = []
 
-    def _draw_couplings(self, exclude: int | None = None) -> None:
-        """Coupling lines and values, optionally leaving out those of one core."""
+    def _draw_couplings(self, exclude=frozenset()) -> None:
+        """Coupling lines and values, leaving out those touching the cores in `exclude`."""
         self._clear("couplings")
         pairs = self.app.display_pairs()
         label_mode = self._value_label_mode(pairs)
-        shown = [p for p in pairs if exclude not in p[:2]]
+        shown = [p for p in pairs if p[0] not in exclude and p[1] not in exclude]
         self.layers["couplings"] = self._coupling_artists(shown, label_mode == "each")
         if label_mode == "note":
             unit = " 1/m" if self.design.is_geometry else ""
@@ -220,8 +225,8 @@ class DesignCanvas(ttk.Frame):
                 artists.append(text)
         return artists
 
-    def _draw_cores(self, exclude: int | None = None) -> None:
-        """Core markers and numbers, optionally leaving out one core."""
+    def _draw_cores(self, exclude=frozenset()) -> None:
+        """Core markers and numbers, leaving out the cores in `exclude`."""
         self._clear("cores")
         if self.design.n_cores == 0:
             hint = self.ax.text(
@@ -236,7 +241,7 @@ class DesignCanvas(ttk.Frame):
             )
             self.layers["cores"].append(hint)
             return
-        indices = [i for i in range(self.design.n_cores) if i != exclude]
+        indices = [i for i in range(self.design.n_cores) if i not in exclude]
         self.layers["cores"] = self._core_artists(indices)
 
     def _core_artists(self, indices: list[int]) -> list:
@@ -332,62 +337,67 @@ class DesignCanvas(ttk.Frame):
         self.layers["overlay"] = artists
 
     def _highlight(self, selection: Selection, color: str, width: float) -> list:
+        """Rings around the selected core(s), or a glow along the selected coupling."""
         xy = self.design.positions()
-        if selection.is_core:
-            if selection.key >= len(xy):
+        if selection.is_coupling:
+            i, j = selection.key
+            if max(i, j) >= len(xy):
                 return []
-            if self.design.is_geometry:
-                radius = self.design.cores[selection.key].radius_um * 1.25
-                ring = plotting.circles(
-                    self.ax,
-                    xy[[selection.key]],
-                    radius,
-                    facecolors="none",
-                    edgecolors=color,
-                    linewidths=width,
-                    zorder=3.5,
-                )
-            else:
-                ring = self.ax.scatter(
-                    *xy[selection.key],
-                    s=(CORE_SIZE_PT + 9) ** 2,
-                    facecolors="none",
-                    edgecolors=color,
-                    linewidths=width,
-                    zorder=3.5,
-                )
-            return [ring]
-        i, j = selection.key
-        if max(i, j) >= len(xy):
+            return self.ax.plot(
+                *xy[[i, j]].T, color=color, lw=6, alpha=0.6, solid_capstyle="round", zorder=0.9
+            )
+        indices = [i for i in selection.core_indices if i < len(xy)]
+        if not indices:
             return []
-        return self.ax.plot(
-            *xy[[i, j]].T, color=color, lw=6, alpha=0.6, solid_capstyle="round", zorder=0.9
-        )
+        if self.design.is_geometry:
+            radii = [self.design.cores[i].radius_um * 1.25 for i in indices]
+            ring = plotting.circles(
+                self.ax,
+                xy[indices],
+                radii,
+                facecolors="none",
+                edgecolors=color,
+                linewidths=width,
+                zorder=3.5,
+            )
+        else:
+            ring = self.ax.scatter(
+                *xy[indices].T,
+                s=(CORE_SIZE_PT + 9) ** 2,
+                facecolors="none",
+                edgecolors=color,
+                linewidths=width,
+                zorder=3.5,
+            )
+        return [ring]
 
     # ── Dragging ─────────────────────────────────────────────────────────────
-    # The canvas is drawn once without the dragged core ("background"); while
-    # the mouse moves only that core, its couplings and its ring are redrawn
+    # The canvas is drawn once without the dragged cores ("background"); while
+    # the mouse moves only those cores, their couplings and rings are redrawn
     # on top ("blitting"), so dragging stays smooth with hundreds of cores.
 
-    def _start_drag(self, index: int) -> None:
-        self._draw_couplings(exclude=index)
-        self._draw_cores(exclude=index)
+    def _start_drag(self, indices: tuple[int, ...]) -> None:
+        moving = frozenset(indices)
+        self._draw_couplings(exclude=moving)
+        self._draw_cores(exclude=moving)
         self._clear("overlay")
         self._hover = None
         self.canvas.draw()
         self._background = self.canvas.copy_from_bbox(self.ax.bbox)
 
     def update_positions(self) -> None:
-        """Redraw the dragged core at its new position (called on every mouse move)."""
+        """Redraw the dragged cores at their new positions (called on every mouse move)."""
         if self._drag is None or self._background is None:
             self.redraw()
             return
-        index = self._drag["index"]
+        indices = self._drag["indices"]
+        moving = set(indices)
         self._clear("moving")
-        pairs = [p for p in self.app.display_pairs() if index in p[:2]]
-        each = self._value_label_mode(self.app.display_pairs()) == "each"
-        artists = self._coupling_artists(pairs, each) + self._core_artists([index])
-        if self.app.selection == Selection.core(index):
+        all_pairs = self.app.display_pairs()
+        pairs = [p for p in all_pairs if p[0] in moving or p[1] in moving]
+        each = self._value_label_mode(all_pairs) == "each"
+        artists = self._coupling_artists(pairs, each) + self._core_artists(list(indices))
+        if self.app.selection is not None:
             artists += self._highlight(self.app.selection, plotting.SELECTION, 2.4)
         self.layers["moving"] = artists
         self.canvas.restore_region(self._background)
@@ -444,19 +454,17 @@ class DesignCanvas(ttk.Frame):
         if event.inaxes is not self.ax:
             return
         self.widget.focus_set()
-        if event.button in (2, 3):
-            self._pan = {
-                "x": event.x,
-                "y": event.y,
-                "xlim": self.ax.get_xlim(),
-                "ylim": self.ax.get_ylim(),
-            }
-            self.widget.configure(cursor="fleur")
+        if event.button == 2 or (event.button == 1 and self._space_down):
+            self._start_pan(event)
+            return
+        hit = self.hit(event)
+        if event.button == 3:
+            self.app.show_context_menu(event.guiEvent, hit)
             return
         if event.button != 1:
             return
 
-        hit, tool = self.hit(event), self.app.tool.get()
+        tool = self.app.tool.get()
         # Tk reports two quick clicks as a double-click even when they are far
         # apart, so only treat it as one when both clicks hit the same item.
         if event.dblclick and hit is not None and hit == self._last_hit:
@@ -471,21 +479,97 @@ class DesignCanvas(ttk.Frame):
         if tool == "coupling":
             self._coupling_click(hit)
             return
-        if hit is not None:
+        if hit is not None and hit.is_core:
+            self._press_core(event, hit.key)
+        elif hit is not None:
             self.app.select(hit)
-            if hit.is_core:
-                core = self.design.cores[hit.key]
-                self._drag = {
-                    "index": hit.key,
-                    "moved": False,
-                    "x": event.x,
-                    "y": event.y,
-                    "offset": (core.x - event.xdata, core.y - event.ydata),
-                }
         elif tool == "core":
             self.app.add_core(*self._snapped(event.xdata, event.ydata))
         else:
-            self.app.select(None)
+            self._start_box(event)
+
+    def _press_core(self, event, index: int) -> None:
+        """Shift-click toggles a core in the selection; otherwise prepare to drag."""
+        selection = self.app.selection
+        if shift_held(event):
+            self.app.select(selection.toggled(index) if selection else Selection.core(index))
+            return
+        if selection is None or index not in selection.core_indices:
+            self.app.select(Selection.core(index))
+        indices = self.app.selection.core_indices  # drag the whole group if one is selected
+        core = self.design.cores[index]
+        self._drag = {
+            "index": index,
+            "indices": indices,
+            "start": {i: (self.design.cores[i].x, self.design.cores[i].y) for i in indices},
+            "moved": False,
+            "x": event.x,
+            "y": event.y,
+            "offset": (core.x - event.xdata, core.y - event.ydata),
+        }
+
+    def _drag_to(self, event) -> None:
+        drag = self._drag
+        if not drag["moved"]:
+            if np.hypot(event.x - drag["x"], event.y - drag["y"]) < DRAG_THRESHOLD_PX:
+                return
+            self.app.record()
+            drag["moved"] = True
+            self._start_drag(drag["indices"])
+        dx, dy = drag["offset"]
+        # The grabbed core follows the mouse (and the grid); the others keep their offsets.
+        x, y = self._snapped(event.xdata + dx, event.ydata + dy)
+        x0, y0 = drag["start"][drag["index"]]
+        for i, (xi, yi) in drag["start"].items():
+            self.design.move_core(i, xi + x - x0, yi + y - y0)
+        self.app.changed(live=True)
+
+    # ── Box selection ────────────────────────────────────────────────────────
+
+    def _start_box(self, event) -> None:
+        self._box = {
+            "start": (event.xdata, event.ydata),
+            "x": event.x,
+            "y": event.y,
+            "add": shift_held(event),
+            "rect": None,
+        }
+
+    def _box_to(self, event) -> None:
+        box = self._box
+        if box["rect"] is None:
+            if np.hypot(event.x - box["x"], event.y - box["y"]) < DRAG_THRESHOLD_PX:
+                return
+            box["rect"] = Rectangle(
+                box["start"],
+                0,
+                0,
+                facecolor=plotting.SELECTION,
+                alpha=0.08,
+                edgecolor=plotting.SELECTION,
+                linewidth=1,
+                linestyle=(0, (4, 3)),
+                zorder=6,
+            )
+            self.ax.add_patch(box["rect"])
+        (x0, y0), x1, y1 = box["start"], event.xdata, event.ydata
+        box["rect"].set_bounds(min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0))
+        self.canvas.draw_idle()
+
+    def _end_box(self) -> None:
+        box, self._box = self._box, None
+        if box["rect"] is None:  # a plain click on empty space
+            if not box["add"]:
+                self.app.select(None)
+            return
+        x, y, w, h = box["rect"].get_bbox().bounds
+        box["rect"].remove()
+        xy = self.design.positions()
+        inside = np.flatnonzero(
+            (xy[:, 0] >= x) & (xy[:, 0] <= x + w) & (xy[:, 1] >= y) & (xy[:, 1] <= y + h)
+        )
+        current = self.app.selection.core_indices if box["add"] and self.app.selection else ()
+        self.app.select(Selection.cores(set(current) | set(inside.tolist())))
 
     def _coupling_click(self, hit: Selection | None) -> None:
         if hit is None or not hit.is_core:
@@ -509,18 +593,11 @@ class DesignCanvas(ttk.Frame):
             return
         self._cursor = (event.xdata, event.ydata)
         self.app.show_position(event.xdata, event.ydata)
-
         if self._drag is not None:
-            drag = self._drag
-            if not drag["moved"]:
-                if np.hypot(event.x - drag["x"], event.y - drag["y"]) < DRAG_THRESHOLD_PX:
-                    return
-                self.app.record()
-                drag["moved"] = True
-                self._start_drag(drag["index"])
-            dx, dy = drag["offset"]
-            self.design.move_core(drag["index"], *self._snapped(event.xdata + dx, event.ydata + dy))
-            self.app.changed(live=True)
+            self._drag_to(event)
+            return
+        if self._box is not None:
+            self._box_to(event)
             return
 
         hover = self.hit(event)
@@ -535,6 +612,8 @@ class DesignCanvas(ttk.Frame):
             self._pan = None
             self.widget.configure(cursor=self._tool_cursor())
             self.update_grid()
+        if self._box is not None:
+            self._end_box()
         if self._drag is not None:
             moved = self._drag["moved"]
             self._drag = None
@@ -561,6 +640,21 @@ class DesignCanvas(ttk.Frame):
         self.ax.set_ylim(y + (y0 - y) * factor, y + (y1 - y) * factor)
         self.update_grid()
 
+    def _start_pan(self, event) -> None:
+        self._pan = {
+            "x": event.x,
+            "y": event.y,
+            "xlim": self.ax.get_xlim(),
+            "ylim": self.ax.get_ylim(),
+        }
+        self.widget.configure(cursor="fleur")
+
+    def _set_space(self, down: bool) -> None:
+        """Space held down turns left-drag into panning (like many drawing programs)."""
+        self._space_down = down
+        if self._pan is None:
+            self.widget.configure(cursor="fleur" if down else self._tool_cursor())
+
     def _pan_to(self, event) -> None:
         pan = self._pan
         (x0, x1), (y0, y1) = pan["xlim"], pan["ylim"]
@@ -578,3 +672,11 @@ class DesignCanvas(ttk.Frame):
 
     def refresh_cursor(self) -> None:
         self.widget.configure(cursor=self._tool_cursor())
+
+
+def shift_held(event) -> bool:
+    """True if Shift was held during a Matplotlib mouse event (read from the Tk event)."""
+    try:
+        return bool(int(event.guiEvent.state) & 0x0001)
+    except (AttributeError, TypeError, ValueError):
+        return False

@@ -5,11 +5,13 @@ Modes are numbered M0, M1, … from the highest β (the in-phase fundamental) do
 
 from __future__ import annotations
 
+import tkinter as tk
 from tkinter import ttk
 
 import numpy as np
 
 from .. import physics, plotting
+from . import theme
 from .analysis import AnalysisWindow
 from .widgets import FigurePanel
 
@@ -17,16 +19,32 @@ PAGE_SIZE = 16
 
 
 class SupermodeWindow(AnalysisWindow):
+    settings_key = "supermodes"
+
     def __init__(self, app):
         super().__init__(app, "Supermodes", "1040x680")
         self.current = 0
         self.page = 0
+        self.display = tk.StringVar(self, self.saved_settings().get("display", "circles"))
+        self._sampling = {}  # field samplings per resolution, reset when the design changes
 
         top = ttk.Frame(self, padding=(12, 10))
         top.pack(fill="x")
         self.info = ttk.Label(top)
         self.info.pack(side="left")
         ttk.Button(top, text="Save figure…", command=self._save).pack(side="right")
+        # Field pictures need physical cores, so this switch exists only in geometry mode.
+        self.display_bar = ttk.Frame(top)
+        ttk.Label(self.display_bar, text="Show").pack(side="left", padx=(0, 6))
+        for value, text in (("circles", "Circles"), ("field", "Field")):
+            ttk.Radiobutton(
+                self.display_bar,
+                text=text,
+                value=value,
+                variable=self.display,
+                style=theme.TOGGLE,
+                command=self._on_display_change,
+            ).pack(side="left", padx=1)
 
         body = ttk.Frame(self, padding=(12, 0, 12, 0))
         body.pack(fill="both", expand=True)
@@ -82,7 +100,26 @@ class SupermodeWindow(AnalysisWindow):
 
     # ── Data ─────────────────────────────────────────────────────────────────
 
+    @property
+    def show_fields(self) -> bool:
+        return self.physical_units and self.display.get() == "field"
+
+    def _on_display_change(self) -> None:
+        self.save_settings({"display": self.display.get()})
+        self._draw_single()
+        self._draw_visible_tab()
+
+    def _field_sampling(self, pixels: int):
+        if pixels not in self._sampling:
+            self._sampling[pixels] = plotting.field_sampling(self.design, pixels)
+        return self._sampling[pixels]
+
     def refresh(self) -> None:
+        self._sampling = {}
+        if self.physical_units:
+            self.display_bar.pack(side="right", padx=(0, 16))
+        else:
+            self.display_bar.pack_forget()
         self.modes = physics.supermodes(self.app.matrix())
         self.xy = self.design.positions()
         self.pairs = self.app.display_pairs()
@@ -121,10 +158,20 @@ class SupermodeWindow(AnalysisWindow):
     def _draw_single(self) -> None:
         fig = self.single.figure
         fig.clear()
-        ax = fig.add_axes([0.03, 0.03, 0.94, 0.86])
-        plotting.draw_field(ax, self.xy, self.pairs, self.modes.vectors[:, self.current])
+        ax = fig.add_axes([0.03, 0.03, 0.84 if self.show_fields else 0.94, 0.86])
+        vector = self.modes.vectors[:, self.current]
+        if self.show_fields:
+            picture = plotting.draw_field_picture(
+                ax, self.design, vector, signed=True, sampling=self._field_sampling(220)
+            )
+            bar = fig.colorbar(picture.image, ax=ax, shrink=0.6, pad=0.02, ticks=[-1, 0, 1])
+            bar.ax.set_yticklabels(["−", "0", "+"])
+            bar.set_label("Field (normalised)")
+            bar.outline.set_visible(False)
+        else:
+            plotting.draw_field(ax, self.xy, self.pairs, vector)
+            plotting.sign_legend(ax, loc="upper right", bbox_to_anchor=(1.0, 1.12))
         ax.set_title(self._title(self.current), fontsize=12, pad=12)
-        plotting.sign_legend(ax, loc="upper right", bbox_to_anchor=(1.0, 1.12))
         self.single.draw()
 
     def _draw_gallery(self) -> None:
@@ -138,9 +185,19 @@ class SupermodeWindow(AnalysisWindow):
         self._gallery_axes = {}
         for k, m in enumerate(shown):
             ax = fig.add_subplot(rows, cols, k + 1)
-            plotting.draw_field(
-                ax, self.xy, self.pairs, self.modes.vectors[:, m], labels=len(self.xy) <= 19
-            )
+            if self.show_fields:
+                plotting.draw_field_picture(
+                    ax,
+                    self.design,
+                    self.modes.vectors[:, m],
+                    signed=True,
+                    sampling=self._field_sampling(90),
+                    labels=False,
+                )
+            else:
+                plotting.draw_field(
+                    ax, self.xy, self.pairs, self.modes.vectors[:, m], labels=len(self.xy) <= 19
+                )
             ax.set_title(
                 self._title(m).replace("   ", "\n").replace("  (degenerate)", " ·deg"), fontsize=8
             )

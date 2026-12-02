@@ -166,13 +166,22 @@ SHORTCUTS = """Tools
   C  Add coupling         D  Delete
   1–4  The same tools, in order
 
+Selecting and editing
+  Drag on empty space   Select the cores inside a box
+  Shift+click           Add or remove a core from the selection
+  Ctrl+A                Select all cores
+  Ctrl+C / V / D        Copy / paste / duplicate cores
+  Arrow keys            Nudge the selection (Shift: larger steps)
+  Delete                Delete the selection
+  Double-click          Edit the core or coupling
+  Right-click           Menu with these actions
+  Ctrl+T                Core table (exact positions, CSV import/export)
+
 Canvas
-  Scroll              Zoom at the cursor
-  Right/middle drag   Pan
-  F                   Fit view
-  Double-click        Edit the core or coupling
-  Delete              Delete the selection
-  Esc                 Cancel / clear the selection
+  Scroll                       Zoom at the cursor
+  Middle-drag or Space+drag    Pan
+  F                            Fit view
+  Esc                          Cancel / clear the selection
 
 File and edit
   Ctrl+N / O / S      New / open / save
@@ -184,4 +193,5 @@ File and edit
 Analysis
   Ctrl+K   Coupling matrix
   Ctrl+M   Supermodes
+  Ctrl+R   Sweep (geometry mode)
   Ctrl+P   Propagation (Space plays / pauses)"""

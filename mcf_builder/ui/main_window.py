@@ -6,21 +6,26 @@ redraws and the live analysis windows stay in sync from one place.
 
 from __future__ import annotations
 
+import copy
 import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
+
+import numpy as np
 
 from .. import __version__, physics
 from ..history import History
 from ..model import DesignMode, FiberDesign
 from . import theme
 from .canvas import DesignCanvas
+from .core_table import CoreTableWindow
 from .dialogs import SHORTCUTS, LatticeDialog
 from .matrix_window import MatrixWindow
 from .panels import PropertiesPanel
 from .propagation_window import PropagationWindow
 from .selection import Selection
 from .supermode_window import SupermodeWindow
+from .sweep_window import SweepWindow
 from .widgets import Tooltip, is_typing
 
 FILE_TYPES = [("MCF design", "*.json"), ("All files", "*.*")]
@@ -63,6 +68,8 @@ class MainWindow:
         self._notify_job = None
         self._flash_job = None
         self.windows: dict[str, tk.Toplevel] = {}
+        self._clipboard = None  # (cores, couplings between them) from Copy
+        self._pastes = 0  # successive pastes are offset further
 
         self.tool = tk.StringVar(root, "core")
         self.mode = tk.StringVar(root, DesignMode.TOPOLOGY.value)
@@ -106,7 +113,13 @@ class MainWindow:
         add(edit, "Undo", self.undo, "Ctrl+Z")
         add(edit, "Redo", self.redo, "Ctrl+Y")
         edit.add_separator()
+        add(edit, "Copy", self.copy, "Ctrl+C")
+        add(edit, "Paste", self.paste, "Ctrl+V")
+        add(edit, "Duplicate", self.duplicate, "Ctrl+D")
+        add(edit, "Select all", self.select_all, "Ctrl+A")
         add(edit, "Delete selection", lambda: self.delete(self.selection), "Del")
+        edit.add_separator()
+        add(edit, "Core table…", self.show_core_table, "Ctrl+T")
         add(edit, "Generate lattice…", self.open_lattice_dialog, "Ctrl+L")
         add(edit, "Clear all…", self.clear_all)
         menu.add_cascade(label="Edit", menu=edit)
@@ -129,6 +142,7 @@ class MainWindow:
         analysis = tk.Menu(menu)
         add(analysis, "Coupling matrix", self.show_matrix, "Ctrl+K")
         add(analysis, "Supermodes", self.show_supermodes, "Ctrl+M")
+        add(analysis, "Sweep", self.show_sweep, "Ctrl+R")
         add(analysis, "Propagation", self.show_propagation, "Ctrl+P")
         menu.add_cascade(label="Analysis", menu=analysis)
 
@@ -182,6 +196,12 @@ class MainWindow:
                 theme.ACCENT,
             ),
             (
+                "Sweep",
+                self.show_sweep,
+                "How couplings and supermodes change with λ, pitch, radius or index (Ctrl+R)",
+                "TButton",
+            ),
+            (
                 "Supermodes",
                 self.show_supermodes,
                 "Eigenmodes of the coupled cores (Ctrl+M)",
@@ -197,6 +217,8 @@ class MainWindow:
             button = ttk.Button(bar, text=label, command=command, style=style)
             button.pack(side="right", padx=(6, 0))
             Tooltip(button, tip)
+            if label == "Sweep":
+                self.sweep_button = button
         ttk.Label(bar, text="Analyse", style="Muted.TLabel").pack(side="right", padx=(0, 4))
         ttk.Separator(self.root).grid(row=1, column=0, sticky="ew")
 
@@ -234,7 +256,11 @@ class MainWindow:
         self.undo_button.pack(side="left", expand=True, fill="x", padx=(0, 2))
         self.redo_button.pack(side="left", expand=True, fill="x", padx=(2, 0))
         ttk.Label(
-            tools, text="Scroll to zoom\nRight-drag to pan", style="Muted.TLabel", justify="left"
+            tools,
+            text="Scroll to zoom\nMiddle-drag or Space+drag\nto pan\nRight-click for more\n"
+            "Drag on empty space to\nselect several cores",
+            style="Muted.TLabel",
+            justify="left",
         ).pack(side="bottom", anchor="w")
 
         ttk.Separator(body, orient="vertical").grid(row=0, column=1, sticky="ns")
@@ -255,6 +281,8 @@ class MainWindow:
 
     def _bind_keys(self) -> None:
         def bind(sequence, action, single_key=False):
+            """single_key: ignore while typing in a text field (also for Ctrl+C/V/A)."""
+
             def handler(event):
                 if single_key and is_typing(event.widget):
                     return None
@@ -262,6 +290,17 @@ class MainWindow:
                 return "break"
 
             self.root.bind(sequence, handler)
+
+        arrows = {"Left": (-1, 0), "Right": (1, 0), "Up": (0, 1), "Down": (0, -1)}
+        for key, (dx, dy) in arrows.items():
+            bind(f"<{key}>", lambda dx=dx, dy=dy: self.nudge(dx, dy, 0.05), single_key=True)
+            bind(f"<Shift-{key}>", lambda dx=dx, dy=dy: self.nudge(dx, dy, 0.5), single_key=True)
+        bind("<Control-c>", self.copy, single_key=True)
+        bind("<Control-v>", self.paste, single_key=True)
+        bind("<Control-d>", self.duplicate, single_key=True)
+        bind("<Control-a>", self.select_all, single_key=True)
+        bind("<Control-t>", self.show_core_table)
+        bind("<Control-r>", self.show_sweep)
 
         for key, _label, shortcut, _tip in TOOLS:
             bind(shortcut.lower(), lambda k=key: self.set_tool(k), single_key=True)
@@ -335,6 +374,7 @@ class MainWindow:
         self.mode.set(self.design.mode.value)
         geometry = self.design.is_geometry
         self.tool_buttons["coupling"].state(["disabled"] if geometry else ["!disabled"])
+        self.sweep_button.state(["!disabled"] if geometry else ["disabled"])
         if geometry and self.tool.get() == "coupling":
             self.tool.set("select")
         if refit:
@@ -352,8 +392,8 @@ class MainWindow:
         s = self.selection
         if s is None:
             return True
-        if s.is_core:
-            return s.key < self.design.n_cores
+        if not s.is_coupling:
+            return max(s.core_indices) < self.design.n_cores
         if self.design.is_geometry:  # computed couplings exist between any two cores
             return max(s.key) < self.design.n_cores
         return s.key in self.design.couplings
@@ -469,10 +509,10 @@ class MainWindow:
             self.flash("Couplings are computed in geometry mode: move or edit the cores instead.")
             return
         self.record()
-        if selection.is_core:
-            self.design.remove_core(selection.key)
-        else:
+        if selection.is_coupling:
             self.design.remove_coupling(*selection.key)
+        else:
+            self.design.remove_cores(selection.core_indices)
         self.selection = None
         self.changed()
 
@@ -569,6 +609,10 @@ class MainWindow:
         self._load(design, Path(name))
 
     def _load(self, design: FiberDesign, path: Path | None) -> None:
+        # Analysis windows read their settings from the design when they open.
+        for window in list(self.windows.values()):
+            if window.winfo_exists():
+                window.close()
         self.design, self.path, self.selection = design, path, None
         self.history.reset()
         self.dirty = False
@@ -623,7 +667,15 @@ class MainWindow:
             window.lift()
             window.focus_force()
             return
-        self.windows[key] = window_class(self)
+        before = set(self.root.winfo_children())
+        try:
+            self.windows[key] = window_class(self)
+        except Exception:
+            # Remove the half-built window, then let the error dialog explain.
+            for widget in set(self.root.winfo_children()) - before:
+                if isinstance(widget, tk.Toplevel):
+                    widget.destroy()
+            raise
 
     def show_matrix(self) -> None:
         self._open_window("matrix", MatrixWindow)
@@ -633,3 +685,161 @@ class MainWindow:
 
     def show_propagation(self) -> None:
         self._open_window("propagation", PropagationWindow)
+
+    def show_sweep(self) -> None:
+        if not self.design.is_geometry:
+            self.flash("Sweeps use the physical core model: switch to geometry mode first.")
+            return
+        self._open_window("sweep", SweepWindow)
+
+    def show_core_table(self) -> None:
+        window = self.windows.get("core_table")
+        if window is not None and window.winfo_exists():
+            window.lift()
+            return
+        self.windows["core_table"] = CoreTableWindow(self)
+
+    def analysis_changed(self) -> None:
+        """An analysis window changed its saved settings: the file has unsaved changes."""
+        if not self.dirty:
+            self.dirty = True
+            name = self.path.name if self.path else "untitled"
+            self.root.title(f"MCF Builder — {name} *")
+
+    # ── Selection editing (copy, paste, nudge, group transforms) ─────────────
+
+    def selected_cores(self) -> tuple[int, ...]:
+        return self.selection.core_indices if self.selection is not None else ()
+
+    def select_all(self) -> None:
+        self.select(Selection.cores(range(self.design.n_cores)))
+
+    def copy(self) -> None:
+        indices = self.selected_cores()
+        if not indices:
+            self.flash("Select one or more cores to copy.")
+            return
+        position = {old: new for new, old in enumerate(indices)}
+        cores = [copy.deepcopy(self.design.cores[i]) for i in indices]
+        couplings = {
+            (position[i], position[j]): k
+            for (i, j), k in self.design.couplings.items()
+            if i in position and j in position
+        }
+        self._clipboard, self._pastes = (cores, couplings), 0
+        self.flash(f"Copied {len(cores)} core(s).")
+
+    def paste(self) -> None:
+        if self._clipboard is None:
+            self.flash("Nothing to paste: copy some cores first (Ctrl+C).")
+            return
+        cores, couplings = self._clipboard
+        self._pastes += 1
+        xs = [c.x for c in cores]
+        shift = (max(xs) - min(xs) + self.design.pitch) * self._pastes  # place to the right
+
+        def apply(design: FiberDesign):
+            first = len(design.cores)
+            for core in cores:
+                new = copy.deepcopy(core)
+                new.x += shift
+                design.cores.append(new)
+            for (i, j), k in couplings.items():
+                design.set_coupling(first + i, first + j, k)
+
+        first = self.design.n_cores
+        self.edit(apply)
+        self.select(Selection.cores(range(first, self.design.n_cores)))
+
+    def duplicate(self) -> None:
+        self.copy()
+        if self.selected_cores():
+            self.paste()
+
+    def nudge(self, dx: int, dy: int, fraction: float) -> None:
+        """Move the selected cores by a fraction of the pitch (arrow keys)."""
+        indices = self.selected_cores()
+        if not indices:
+            return
+        step = fraction * self.design.pitch
+
+        def apply(design: FiberDesign):
+            for i in indices:
+                design.cores[i].x += dx * step
+                design.cores[i].y += dy * step
+
+        self.edit(apply)
+
+    def transform_selection(self, *, shift=(0.0, 0.0), angle_deg=0.0, scale=1.0) -> None:
+        """Move, rotate (counter-clockwise) and scale the selected cores about their centre."""
+        indices = self.selected_cores()
+        if not indices:
+            return
+        xy = self.design.positions()[list(indices)]
+        centre = xy.mean(axis=0)
+        theta = np.deg2rad(angle_deg)
+        rotation = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]])
+        new = (xy - centre) @ rotation.T * scale + centre + np.asarray(shift)
+
+        def apply(design: FiberDesign):
+            for i, (x, y) in zip(indices, new):
+                design.move_core(i, float(x), float(y))
+
+        self.edit(apply)
+
+    def align_selection(self, axis: str) -> None:
+        """Line the selected cores up horizontally (same y) or vertically (same x)."""
+        indices = self.selected_cores()
+        if len(indices) < 2:
+            return
+        mean_x, mean_y = self.design.positions()[list(indices)].mean(axis=0)
+
+        def apply(design: FiberDesign):
+            for i in indices:
+                if axis == "horizontal":
+                    design.cores[i].y = float(mean_y)
+                else:
+                    design.cores[i].x = float(mean_x)
+
+        self.edit(apply)
+
+    def set_for_selection(self, attribute: str, value: float) -> None:
+        """Give every selected core the same radius or index."""
+        indices = self.selected_cores()
+
+        def apply(design: FiberDesign):
+            for i in indices:
+                setattr(design.cores[i], attribute, value)
+
+        self.edit(apply)
+
+    def show_context_menu(self, tk_event, hit: Selection | None) -> None:
+        """Right-click menu on the canvas. Clicking an unselected item selects it first."""
+        if hit is not None and hit.is_core and hit.key not in self.selected_cores():
+            self.select(hit)
+        elif hit is not None and hit.is_coupling:
+            self.select(hit)
+        has_cores = bool(self.selected_cores())
+        entries = [
+            ("Copy", self.copy, "Ctrl+C", has_cores),
+            ("Paste", self.paste, "Ctrl+V", self._clipboard is not None),
+            ("Duplicate", self.duplicate, "Ctrl+D", has_cores),
+            ("Delete", lambda: self.delete(self.selection), "Del", self.selection is not None),
+            None,
+            ("Select all", self.select_all, "Ctrl+A", self.design.n_cores > 0),
+            ("Core table…", self.show_core_table, "Ctrl+T", True),
+            ("Fit view", self.fit_view, "F", True),
+        ]
+        menu = tk.Menu(self.root)
+        for entry in entries:
+            if entry is None:
+                menu.add_separator()
+                continue
+            label, command, accelerator, enabled = entry
+            menu.add_command(
+                label=label,
+                command=command,
+                accelerator=accelerator,
+                state="normal" if enabled else "disabled",
+            )
+        menu.tk_popup(tk_event.x_root, tk_event.y_root)

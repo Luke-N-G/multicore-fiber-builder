@@ -7,6 +7,7 @@ single source of truth that the canvas draws and the analysis tools read.
 from __future__ import annotations
 
 import copy
+import csv
 import json
 from dataclasses import asdict, dataclass, field
 from enum import Enum
@@ -14,7 +15,8 @@ from pathlib import Path
 
 import numpy as np
 
-FILE_FORMAT_VERSION = 1
+# 1: cores, couplings, geometry settings. 2: adds the "analysis" settings section.
+FILE_FORMAT_VERSION = 2
 
 # Neighbour spacing used for drawing in topology mode (positions have no unit).
 TOPOLOGY_PITCH = 1.0
@@ -58,6 +60,10 @@ class FiberDesign:
     couplings: dict[Pair, float] = field(default_factory=dict)  # topology mode only
     geometry: GeometrySettings = field(default_factory=GeometrySettings)
     default_coupling: float = 1.0  # value given to new couplings in topology mode
+    # Settings of the analysis windows (launch condition, length, sweep range, ...),
+    # saved with the design so results can be reproduced. Keyed by window name;
+    # each window owns the contents of its entry.
+    analysis: dict = field(default_factory=dict)
 
     # ── Queries ──────────────────────────────────────────────────────────────
 
@@ -94,12 +100,17 @@ class FiberDesign:
     def add_core(self, x: float, y: float) -> int:
         """Add a core with the default geometry parameters; return its index."""
         g = self.geometry
-        self.cores.append(Core(x, y, g.default_radius_um, g.default_n_core))
+        self.cores.append(Core(float(x), float(y), g.default_radius_um, g.default_n_core))
         return self.n_cores - 1
 
     def move_core(self, index: int, x: float, y: float) -> None:
-        self.cores[index].x = x
-        self.cores[index].y = y
+        self.cores[index].x = float(x)
+        self.cores[index].y = float(y)
+
+    def remove_cores(self, indices) -> None:
+        """Delete several cores (and their couplings)."""
+        for index in sorted(set(indices), reverse=True):
+            self.remove_core(index)
 
     def remove_core(self, index: int) -> None:
         """Delete a core, its couplings, and shift the indices of later cores."""
@@ -151,6 +162,7 @@ class FiberDesign:
             "geometry": asdict(self.geometry),
             "cores": [asdict(c) for c in self.cores],
             "couplings": [[i, j, k] for (i, j), k in sorted(self.couplings.items())],
+            "analysis": copy.deepcopy(self.analysis),
         }
 
     @classmethod
@@ -163,12 +175,41 @@ class FiberDesign:
             cores=[Core(**c) for c in data.get("cores", [])],
             geometry=GeometrySettings(**data.get("geometry", {})),
             default_coupling=float(data.get("default_coupling", 1.0)),
+            analysis=dict(data.get("analysis", {})),
         )
         for i, j, k in data.get("couplings", []):
             if not (0 <= i < design.n_cores and 0 <= j < design.n_cores):
                 raise ValueError(f"Coupling ({i}, {j}) refers to a missing core.")
             design.set_coupling(int(i), int(j), k)
         return design
+
+    def export_cores_csv(self, path: str | Path) -> None:
+        """Write one row per core: x, y, radius_um, n_core."""
+        with open(path, "w", newline="", encoding="utf-8") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["x", "y", "radius_um", "n_core"])
+            for c in self.cores:
+                values = (c.x, c.y, c.radius_um, c.n_core)
+                writer.writerow([repr(float(v)) for v in values])
+
+    def read_cores_csv(self, path: str | Path) -> list[Core]:
+        """Cores from a CSV with columns x, y and optionally radius_um (or radius) and
+        n_core (or n). Missing values use the defaults for new cores."""
+        g = self.geometry
+        with open(path, newline="", encoding="utf-8-sig") as handle:
+            rows = list(csv.DictReader(handle))
+        if not rows or not {"x", "y"} <= {k.strip().lower() for k in rows[0]}:
+            raise ValueError("The CSV file needs a header row with at least the columns x and y.")
+        cores = []
+        for number, row in enumerate(rows, start=2):
+            row = {k.strip().lower(): (v or "").strip() for k, v in row.items() if k}
+            try:
+                radius = row.get("radius_um") or row.get("radius") or g.default_radius_um
+                n_core = row.get("n_core") or row.get("n") or g.default_n_core
+                cores.append(Core(float(row["x"]), float(row["y"]), float(radius), float(n_core)))
+            except ValueError:
+                raise ValueError(f"Row {number} of the CSV file contains a non-number.") from None
+        return cores
 
     def save(self, path: str | Path) -> None:
         Path(path).write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")

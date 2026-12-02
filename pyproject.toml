@@ -1,6 +1,6 @@
 [project]
 name = "mcf-builder"
-version = "2.0.0"
+version = "2.1.0"
 description = "Interactive GUI for building and analysing multicore fibres"
 readme = "README.md"
 license = { text = "MIT" }

@@ -1,3 +1,4 @@
+import numpy as np
 import pytest
 
 from mcf_builder.history import History
@@ -64,3 +65,39 @@ def test_undo_redo():
     assert again.n_cores == 1
     assert history.undo(FiberDesign()) is not None
     assert not history.can_undo
+
+
+def test_analysis_settings_round_trip_and_old_files_load(tmp_path):
+    design = triangle()
+    design.analysis["propagation"] = {"length": 12.5, "amplitude": [1.0, 0.0, 0.0]}
+    path = tmp_path / "design.json"
+    design.save(path)
+    assert FiberDesign.load(path).analysis == design.analysis
+    old = design.to_dict()
+    old["format_version"] = 1
+    del old["analysis"]
+    assert FiberDesign.from_dict(old).analysis == {}
+
+
+def test_remove_several_cores():
+    design = triangle()
+    design.remove_cores([2, 0])
+    assert design.n_cores == 1 and design.couplings == {}
+
+
+def test_core_csv_round_trip_and_defaults(tmp_path):
+    design = triangle()
+    design.cores[1].radius_um = 5.0
+    design.cores[2].x = np.float64(0.25)  # values from Matplotlib events are NumPy floats
+    path = tmp_path / "cores.csv"
+    design.export_cores_csv(path)
+    assert design.read_cores_csv(path) == design.cores
+    minimal = tmp_path / "minimal.csv"
+    minimal.write_text("X,Y\n1,2\n3,4\n", encoding="utf-8")
+    cores = design.read_cores_csv(minimal)
+    assert [(c.x, c.y) for c in cores] == [(1, 2), (3, 4)]
+    assert cores[0].radius_um == design.geometry.default_radius_um
+    bad = tmp_path / "bad.csv"
+    bad.write_text("a,b\n1,2\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        design.read_cores_csv(bad)

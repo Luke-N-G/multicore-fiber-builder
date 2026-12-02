@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tkinter as tk
 from tkinter import ttk
 
 import numpy as np
@@ -125,8 +126,94 @@ class PropertiesPanel(ScrollableFrame):
             return
         if selection.is_core:
             self._build_core(box, selection.key)
+        elif selection.is_group:
+            self._build_group(box, selection.core_indices)
         else:
             self._build_coupling(box, *selection.key)
+
+    def _build_group(self, box, indices: tuple[int, ...]) -> None:
+        """Several cores: move, rotate, scale or align them together."""
+        self._heading(box, f"{len(indices)} cores selected")
+        unit = "µm" if self.design.is_geometry else ""
+        row = 1
+
+        def action_row(label, entries, button, command):
+            """A caption line, then entry boxes and a button on the next line."""
+            nonlocal row
+            ttk.Label(box, text=label).grid(row=row, column=0, columnspan=3, sticky="w")
+            frame = ttk.Frame(box)
+            frame.grid(row=row + 1, column=0, columnspan=3, sticky="ew", pady=(2, 6))
+            variables = []
+            for default, prefix, suffix in entries:
+                if prefix:
+                    ttk.Label(frame, text=prefix, style="Muted.TLabel").pack(
+                        side="left", padx=(0, 2)
+                    )
+                var = tk.StringVar(value=default)
+                ttk.Entry(frame, textvariable=var, width=6, justify="right").pack(side="left")
+                ttk.Label(frame, text=suffix, style="Muted.TLabel").pack(side="left", padx=(2, 8))
+                variables.append(var)
+
+            def run():
+                try:
+                    values = [float(v.get().replace(",", ".")) for v in variables]
+                except ValueError:
+                    self.app.flash_error("Enter numbers to transform the selection.")
+                    return
+                command(*values)
+
+            ttk.Button(frame, text=button, command=run).pack(side="right")
+            row += 2
+
+        action_row(
+            f"Move by ({unit})" if unit else "Move by",
+            [(f"{self.design.pitch:g}", "x", ""), ("0", "y", "")],
+            "Move",
+            lambda dx, dy: self.app.transform_selection(shift=(dx, dy)),
+        )
+        action_row(
+            "Rotate about their centre",
+            [("60", "", "°")],
+            "Rotate",
+            lambda a: self.app.transform_selection(angle_deg=a),
+        )
+        action_row(
+            "Scale about their centre",
+            [("1.1", "", "×")],
+            "Scale",
+            lambda f: self.app.transform_selection(scale=f),
+        )
+        for text, axis in (("Align horizontally", "horizontal"), ("Align vertically", "vertical")):
+            ttk.Button(box, text=text, command=lambda a=axis: self.app.align_selection(a)).grid(
+                row=row, column=0, columnspan=3, sticky="ew", pady=1
+            )
+            row += 1
+        if self.design.is_geometry:
+            self._note(box, "Set for all selected cores (blank if they differ):", row)
+            self._field(
+                "group_radius",
+                box,
+                row + 1,
+                "Radius",
+                "µm",
+                lambda v: self.app.set_for_selection("radius_um", v),
+                positive,
+            )
+            self._field(
+                "group_n_core",
+                box,
+                row + 2,
+                "n_core",
+                "",
+                lambda v: self.app.set_for_selection("n_core", v),
+                self._check_n_core,
+                INDEX_FMT,
+            )
+            row += 3
+        ttk.Button(
+            box, text="Delete cores", command=lambda: self.app.delete(self.app.selection)
+        ).grid(row=row, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        self._note(box, "Shift-click adds or removes cores; arrow keys nudge them.", row + 1)
 
     def _build_core(self, box, index: int) -> None:
         geometry = self.design.is_geometry
@@ -277,6 +364,12 @@ class PropertiesPanel(ScrollableFrame):
         self._set("threshold", 100 * g.display_threshold)
 
         if selection is None:
+            return
+        if selection.is_group:
+            cores = [design.cores[i] for i in selection.core_indices]
+            for key, attribute in (("group_radius", "radius_um"), ("group_n_core", "n_core")):
+                values = {getattr(c, attribute) for c in cores}
+                self._set(key, values.pop() if len(values) == 1 else None)
             return
         if selection.is_core:
             core = design.cores[selection.key]

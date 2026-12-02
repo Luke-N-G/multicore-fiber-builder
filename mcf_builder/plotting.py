@@ -20,6 +20,8 @@ from matplotlib.collections import EllipseCollection, LineCollection
 from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.lines import Line2D
 
+from . import physics
+
 # ── Palette ──────────────────────────────────────────────────────────────────
 
 TEXT = "#191919"
@@ -291,3 +293,85 @@ def update_power(drawing: FieldDrawing, power: np.ndarray) -> None:
     power = np.clip(power, 0, 1)
     set_radii(drawing.cores, amplitude_radii(drawing.max_radius, power))
     drawing.cores.set_array(power)
+
+
+# ── Field pictures (geometry mode) ───────────────────────────────────────────
+
+
+@dataclass
+class FieldPicture:
+    """A cross-section image built from the cores' LP01 fields."""
+
+    image: object  # AxesImage
+    basis: np.ndarray  # (N, ny, nx) normalised core fields on the grid
+    signed: bool  # True: real field (red/blue); False: intensity (blue ramp)
+    labels: list
+
+
+def field_grid(design, pixels: int) -> tuple[np.ndarray, np.ndarray]:
+    """x and y sample points (µm) covering all cores and their evanescent tails."""
+    xy = design.positions()
+    reach = max(
+        2.5 * physics.core_mode(c, design.geometry).mode_field_radius_um for c in design.cores
+    )
+    (x0, y0), (x1, y1) = xy.min(axis=0) - reach, xy.max(axis=0) + reach
+    step = max(x1 - x0, y1 - y0) / pixels
+    return np.arange(x0, x1 + step, step), np.arange(y0, y1 + step, step)
+
+
+def field_sampling(design, pixels: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(x, y, basis) for draw_field_picture; reuse it while the design is unchanged."""
+    x, y = field_grid(design, pixels)
+    return x, y, physics.field_basis(design, x, y)
+
+
+def draw_field_picture(ax, design, values, *, signed: bool, sampling=None, labels=True):
+    """Image of the fibre's transverse field.
+
+    signed=True: `values` are real core amplitudes (a supermode); shows the field
+    with its sign. signed=False: `values` are complex amplitudes (N,) or a
+    coherence matrix (N, N); shows the intensity. `sampling` comes from
+    field_sampling() (computed here at 220 pixels if omitted).
+    """
+    x, y, basis = sampling if sampling is not None else field_sampling(design, 220)
+    image = ax.imshow(
+        np.zeros((len(y), len(x))),
+        extent=(x[0], x[-1], y[0], y[-1]),
+        origin="lower",
+        cmap=DIVERGING_CMAP if signed else POWER_CMAP,
+        vmin=-1 if signed else 0,
+        vmax=1,
+        interpolation="bilinear",
+    )
+    xy = design.positions()
+    circles(
+        ax,
+        xy,
+        [c.radius_um for c in design.cores],
+        facecolors="none",
+        edgecolors=TEXT_SECONDARY,
+        linewidths=0.6,
+        alpha=0.6,
+        zorder=3,
+    )
+    picture = FieldPicture(image, basis, signed, label_cores(ax, xy, size=7) if labels else [])
+    update_field_picture(picture, values)
+    clean_axes(ax)
+    ax.set_aspect("equal", adjustable="box")
+    return picture
+
+
+def update_field_picture(picture: FieldPicture, values) -> None:
+    values = np.asarray(values)
+    if picture.signed:
+        field = np.tensordot(np.real(values), picture.basis, axes=1)
+        data = field / max(np.abs(field).max(), 1e-300)
+    else:
+        if values.ndim == 1:  # coherent field: |Σ a_i ψ_i|²
+            intensity = np.abs(np.tensordot(values, picture.basis, axes=1)) ** 2
+        else:  # coherence matrix R_ij = <a_i a_j*>: Σ_ij R_ij ψ_i ψ_j
+            intensity = np.einsum(
+                "ij,ixy,jxy->xy", np.real(values), picture.basis, picture.basis, optimize=True
+            )
+        data = intensity / max(intensity.max(), 1e-300)
+    picture.image.set_data(data)

@@ -10,16 +10,18 @@ Design coupled-core structures either by defining the topology and couplings by 
 
 ## Features
 
-- Place, drag and delete cores; zoom, pan, fit view and snap to grid
+- Place, drag and delete cores; box-select, Shift-click, copy / paste, nudge, and move / rotate / scale / align groups of cores; zoom, pan, fit view and snap to grid
+- Core table with exact positions and CSV import / export
 - **Topology mode**: couplings entered by hand
 - **Geometry mode**: couplings (1/m) computed from core radius, index and spacing with coupled-mode theory, including the β mismatch of non-identical cores
 - Lattice generator: hexagonal (any number of rings), square, ring, line; replace the design or add next to it
 - Properties panel to edit the selected core or coupling and the design settings in place
-- Undo / redo, save / load designs as JSON, export the canvas as PNG, PDF or SVG
+- Undo / redo, save / load designs as JSON (including the analysis settings), export the canvas as PNG, PDF or SVG
 - Analysis windows:
   - **Coupling matrix**: heatmap and table, copy or export to CSV
-  - **Supermodes**: list, single-mode view and gallery of all modes
-  - **Propagation**: launch per core or per supermode (amplitude and phase), power versus z as curves or as a heatmap with one lane per core (linear or dB), animated cross-section, optional Kerr nonlinearity, CSV export
+  - **Supermodes**: list, single-mode view and gallery of all modes, as circles or (geometry mode) real field pictures
+  - **Sweep** (geometry mode): coupling, coupling length, supermode β and supermode group delay versus wavelength, pitch, core radius or index; find the value that gives a target coupling and apply it
+  - **Propagation**: continuous wave or pulses; launch per core or per supermode (amplitude and phase); power or pulse energy versus z as curves or as a heatmap with one lane per core (linear or dB), pulse shapes at any z; animated cross-section as circles or real field; optional Kerr nonlinearity; CSV export
 
 ---
 
@@ -42,6 +44,16 @@ Design coupled-core structures either by defining the topology and couplings by 
 ![Propagation](docs/assets/excitation-builder.png)
 
 ![Propagation](docs/assets/propagation-animation.gif)
+
+### Sweep
+
+![Sweep](docs/assets/sweep.png)
+
+### Pulse propagation
+
+A 1 ps pulse at 500 W launched into the centre core: the Kerr effect keeps most of the light there.
+
+![Pulse propagation](docs/assets/pulse-propagation.png)
 
 ---
 
@@ -83,23 +95,40 @@ Use the **Topology / Geometry** switch in the toolbar. Switching rescales the po
 
 | Tool | Key | What it does |
 |---|---|---|
-| Select | V | Select cores or couplings; drag cores to move them |
+| Select | V | Select cores or couplings; drag cores to move them; drag on empty space to select a group |
 | Add core | A | Click empty space to add a core |
 | Add coupling | C | Click two cores to connect them (topology mode) |
 | Delete | D | Click a core or coupling to delete it |
 
 - **Generate lattice…** (Ctrl+L) creates hexagonal, square, ring or line arrangements with a live preview.
 - Edit the selected core or coupling in the panel on the right (double-click jumps there).
-- Scroll to zoom, right- or middle-drag to pan, **F** to fit the view.
+- Select several cores by dragging a box on empty space, or Shift-click to add and remove cores. The panel then offers move, rotate, scale and align for the group, and (geometry mode) a common radius or index. Dragging any selected core moves the whole group.
+- Ctrl+C / Ctrl+V / Ctrl+D copy, paste and duplicate cores; arrow keys nudge them (Shift for larger steps); Ctrl+A selects all. Right-click opens a menu with these actions.
+- **Edit → Core table…** (Ctrl+T) lists exact positions (and radius and index in geometry mode), and imports or exports cores as CSV (columns `x, y` and optionally `radius_um, n_core`).
+- Scroll to zoom, middle-drag or Space+drag to pan, **F** to fit the view.
 - Ctrl+Z / Ctrl+Y undo and redo; Ctrl+S saves. **Help → Keyboard shortcuts** lists everything.
 
 ### Analyse
 
-The buttons at the top right open **Coupling matrix** (Ctrl+K), **Supermodes** (Ctrl+M) and **Propagation** (Ctrl+P).
+The buttons at the top right open **Coupling matrix** (Ctrl+K), **Supermodes** (Ctrl+M), **Sweep** (Ctrl+R, geometry mode) and **Propagation** (Ctrl+P). Their settings are saved with the design, so opening a file brings back the same analysis.
 
-Supermodes are numbered M0, M1, … from the highest β, so M0 is the in-phase fundamental.
+Supermodes are numbered M0, M1, … from the highest β, so M0 is the in-phase fundamental. In geometry mode, **Show: Field** draws the real transverse field built from each core's LP01 mode instead of circles.
+
+### Sweep
+
+Choose a parameter (wavelength, core pitch, radius or index of all cores, cladding index), a range and what to plot: the strongest coupling κ, the coupling length π/(2κ), the supermode β or, for wavelength sweeps, the supermode group delays (the differential mode delay). Under **Find a value**, enter a target κ or coupling length; the window finds the parameter value that gives it and **Apply to design** sets it.
 
 In the propagation window, choose the launch condition per core or per supermode, set the length (or press **Auto**), and press **Play** (or Space). **Show power as** switches between curves and a heatmap with one lane per core along z: the darker a lane, the more power that core carries there. An optional logarithmic colour scale (dB below the peak) makes weak power visible.
+
+### Pulses
+
+Switch **Signal** to **Pulse** and set the peak power, the shape (Gaussian or sech), the duration (FWHM) and the group-velocity dispersion β2. In geometry mode, **Coupling dispersion** adds dC/dω from the geometry model, so supermodes travel at different group velocities and a pulse can split between them. The time window is chosen automatically (**Advanced** lets you set it). **Show: Pulses** displays the pulse in every core at the current z; curves and heatmap show pulse energy (pJ) per core.
+
+The model is the coupled nonlinear Schrödinger equation, in the frequency domain
+
+dã/dz = −i (C + C1 Ω + β2/2 Ω²) ã − i γ FFT(|a|² a),
+
+solved with a split-step method (exact per frequency for the linear part). The tests check it against a fundamental soliton, Gaussian dispersive broadening and two-core pulse splitting.
 
 ### Kerr nonlinearity
 
@@ -133,26 +162,31 @@ The canvas warns about overlapping cores (red outline), where coupled-mode theor
 ```
 main.py                 start the app
 mcf_builder/
-  model.py              design data (cores, couplings, settings), JSON save/load
+  model.py              design data (cores, couplings, settings), JSON and CSV save/load
   history.py            undo / redo
   lattices.py           lattice generators
-  physics.py            core modes, coupling matrix, supermodes, propagation
-  plotting.py           shared Matplotlib drawing and colours
+  physics.py            core modes and fields, coupling matrix and its dispersion,
+                        supermodes, CW propagation (linear and Kerr)
+  pulses.py             pulse propagation (coupled nonlinear Schrödinger equations)
+  sweeps.py             parameter sweeps and target finding
+  plotting.py           shared Matplotlib drawing, colours and field pictures
   ui/
     main_window.py      main window, menus, shortcuts, edit handling
     canvas.py           interactive drawing canvas
     panels.py           properties panel
     dialogs.py          lattice dialog, shortcut list
+    core_table.py       core table with CSV import / export
     matrix_window.py    coupling matrix viewer
     supermode_window.py supermode browser
-    propagation_window.py  propagation and animation
+    sweep_window.py     parameter sweeps
+    propagation_window.py  CW and pulse propagation, animation
     widgets.py, theme.py, analysis.py, selection.py   small helpers
-tests/                  pytest suite for the model, lattices and physics
+tests/                  pytest suite for the model, lattices, physics, pulses and sweeps
 examples/               example designs
 app.py                  previous single-file version (backup)
 ```
 
-`model.py`, `lattices.py` and `physics.py` contain no GUI code, so they can also be used from scripts or notebooks:
+`model.py`, `lattices.py`, `physics.py`, `pulses.py` and `sweeps.py` contain no GUI code, so they can also be used from scripts or notebooks:
 
 ```python
 from mcf_builder import lattices, physics

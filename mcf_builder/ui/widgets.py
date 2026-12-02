@@ -88,7 +88,8 @@ class NumberField:
         self.on_commit, self.check, self.report, self.fmt = on_commit, check, report, fmt
         self.value: float | None = None
         self.var = tk.StringVar()
-        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=2)
+        self.label = ttk.Label(parent, text=label)
+        self.label.grid(row=row, column=0, sticky="w", pady=2)
         self.entry = ttk.Entry(parent, textvariable=self.var, width=width, justify="right")
         self.entry.grid(row=row, column=1, sticky="ew", padx=(6, 4), pady=2)
         self.unit_label = ttk.Label(parent, text=unit, style="Muted.TLabel")
@@ -109,6 +110,8 @@ class NumberField:
         if not self.entry.winfo_exists():
             return
         text = self.var.get().strip().replace(",", ".")
+        if not text and self.value is None:
+            return  # an empty field showing "no common value": nothing to apply
         if self.value is not None and text == self.fmt.format(self.value):
             self.entry.state(["!invalid"])
             return  # unchanged (avoids replacing a value by its rounded display)
@@ -228,6 +231,30 @@ class ScrollableFrame(ttk.Frame):
         else:
             step = -1 if event.delta > 0 else 1
         self.canvas.yview_scroll(step * 2, "units")
+
+
+class Collapsible(ttk.Frame):
+    """A section whose `body` is hidden until its "▸ title" header is clicked."""
+
+    def __init__(self, parent, title: str, open_: bool = False):
+        super().__init__(parent)
+        self.title, self.open = title, open_
+        self.header = ttk.Label(self, cursor="hand2", style="Muted.TLabel")
+        self.header.pack(anchor="w")
+        self.header.bind("<Button-1>", lambda e: self.toggle())
+        self.body = ttk.Frame(self)
+        self._update()
+
+    def toggle(self) -> None:
+        self.open = not self.open
+        self._update()
+
+    def _update(self) -> None:
+        self.header.configure(text=("▾ " if self.open else "▸ ") + self.title)
+        if self.open:
+            self.body.pack(fill="x", pady=(4, 0))
+        else:
+            self.body.pack_forget()
 
 
 def set_enabled(widget: tk.Widget, enabled: bool) -> None:

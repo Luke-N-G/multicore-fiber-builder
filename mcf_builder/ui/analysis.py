@@ -44,6 +44,20 @@ class AnalysisWindow(tk.Toplevel):
     def refresh(self) -> None:
         raise NotImplementedError
 
+    # ── Settings saved with the design ───────────────────────────────────────
+
+    settings_key: str = ""  # entry of FiberDesign.analysis owned by this window
+
+    def saved_settings(self) -> dict:
+        """This window's settings from the design file (empty if none were saved)."""
+        return dict(self.design.analysis.get(self.settings_key, {}))
+
+    def save_settings(self, settings: dict) -> None:
+        """Store settings in the design, so File → Save keeps them. Not an undo step."""
+        if self.design.analysis.get(self.settings_key) != settings:
+            self.design.analysis[self.settings_key] = settings
+            self.app.analysis_changed()
+
     def close(self) -> None:
         self.app.unsubscribe(self._design_changed)
         self.destroy()
