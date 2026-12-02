@@ -1,8 +1,9 @@
 """Propagation: choose the launched field, then watch power move between cores.
 
-Left: launch condition (per core or per supermode, amplitude + phase) and the
-propagation length. Right: power in every core versus z, the cross-section at
-the current z, and playback controls.
+Left: launch condition (per core or per supermode, amplitude + phase), the
+propagation length and the optional Kerr nonlinearity. Right: power versus z
+(as curves or as a core-by-z heatmap), the cross-section at the current z, and
+playback controls.
 """
 
 from __future__ import annotations
@@ -14,16 +15,34 @@ from tkinter import filedialog, ttk
 import numpy as np
 from matplotlib.collections import LineCollection
 from matplotlib.lines import Line2D
+from matplotlib.ticker import MaxNLocator
+from matplotlib.transforms import blended_transform_factory
 
 from .. import physics, plotting
 from . import theme
 from .analysis import AnalysisWindow
-from .widgets import FigurePanel, NumberField, positive
+from .panels import format_length
+from .widgets import FigurePanel, NumberField, positive, set_enabled
 
 SPEEDS = {"¼×": 0.25, "½×": 0.5, "1×": 1.0, "2×": 2.0, "4×": 4.0}
 FPS = 30
 SWEEP_SECONDS = 8  # one full sweep at 1× speed
 MAX_COLOURED = len(plotting.SERIES)
+LOG_FLOOR_DB = -40  # lowest power shown on the logarithmic heatmap scale
+
+
+def lane_gap(n_cores: int) -> float:
+    """Blank space between heatmap lanes, as a fraction of a row (none when rows get thin)."""
+    if n_cores <= 60:
+        return 0.3
+    return 0.15 if n_cores <= 150 else 0.0
+
+
+# γ is entered per kilometre in geometry mode (the usual fibre unit) and per
+# length unit in topology mode; the solver needs it per unit of z.
+GAMMA_UNIT = {"geometry": "1/(W·km)", "topology": "1/(W·z)"}
+GAMMA_TO_SOLVER = {"geometry": 1e-3, "topology": 1.0}
+GAMMA_DEFAULT = {"geometry": 1.3, "topology": 1.0}
 
 
 class PropagationWindow(AnalysisWindow):
@@ -31,6 +50,11 @@ class PropagationWindow(AnalysisWindow):
         super().__init__(app, "Propagation", "1300x740")
         self.basis = tk.StringVar(self, "cores")
         self.normalise = tk.BooleanVar(self, True)
+        self.nonlinear = tk.BooleanVar(self, False)
+        self.input_power = 1.0  # W, used when the nonlinearity is on
+        self.gamma = dict(GAMMA_DEFAULT)  # per design mode, in the units of GAMMA_UNIT
+        self.view = tk.StringVar(self, "curves")  # "curves" or "heatmap"
+        self.log_scale = tk.BooleanVar(self, False)
         self.speed = tk.StringVar(self, "1×")
         self.length = 1.0
         self.samples = 600
@@ -154,12 +178,42 @@ class PropagationWindow(AnalysisWindow):
             check=lambda v: None if 10 <= v <= 20000 and v == int(v) else "Use 10–20000 samples.",
             report=self.app.flash_error,
         )
-        ttk.Checkbutton(
+        self.normalise_check = ttk.Checkbutton(
             settings,
             text="Normalise input power to 1",
             variable=self.normalise,
             command=self.schedule_run,
-        ).grid(row=2, column=0, columnspan=4, sticky="w", pady=(4, 0))
+        )
+        self.normalise_check.grid(row=2, column=0, columnspan=4, sticky="w", pady=(4, 0))
+
+        ttk.Checkbutton(
+            settings,
+            text="Kerr nonlinearity (phase γ|A|² z)",
+            variable=self.nonlinear,
+            command=self._on_nonlinear_toggle,
+        ).grid(row=3, column=0, columnspan=4, sticky="w", pady=(8, 2))
+        self.power_field = NumberField(
+            settings,
+            4,
+            "Input power",
+            "W",
+            on_commit=self._set_input_power,
+            check=positive,
+            report=self.app.flash_error,
+        )
+        self.gamma_field = NumberField(
+            settings,
+            5,
+            "γ",
+            "",
+            on_commit=self._set_gamma,
+            check=lambda v: None if v >= 0 else "γ cannot be negative.",
+            report=self.app.flash_error,
+        )
+        self.nonlinear_info = ttk.Label(
+            settings, style="Muted.TLabel", justify="left", wraplength=270
+        )
+        self.nonlinear_info.grid(row=6, column=0, columnspan=4, sticky="w")
 
         ttk.Separator(side).grid(row=8, column=0, columnspan=3, sticky="ew", pady=12)
         files = ttk.Frame(side)
@@ -176,6 +230,23 @@ class PropagationWindow(AnalysisWindow):
         self.plot.pack(fill="both", expand=True)
         self.plot.canvas.mpl_connect("button_press_event", self._on_plot_click)
         self.plot.canvas.mpl_connect("draw_event", self._on_full_draw)
+
+        view = ttk.Frame(right, padding=(0, 0, 0, 6))
+        view.pack(fill="x", side="top", before=self.plot)
+        ttk.Label(view, text="Show power as").pack(side="left", padx=(0, 6))
+        for value, text in (("curves", "Curves"), ("heatmap", "Heatmap")):
+            ttk.Radiobutton(
+                view,
+                text=text,
+                value=value,
+                variable=self.view,
+                style=theme.TOGGLE,
+                command=self._on_view_change,
+            ).pack(side="left", padx=1)
+        self.log_check = ttk.Checkbutton(
+            view, text="Logarithmic colour scale (dB)", variable=self.log_scale, command=self._draw
+        )
+        self.log_check.pack(side="left", padx=(12, 0))
 
         self.live_note(right).pack(side="bottom", anchor="e", pady=(6, 0), before=self.plot)
         bar = ttk.Frame(right, padding=(0, 6, 0, 0))
@@ -219,15 +290,31 @@ class PropagationWindow(AnalysisWindow):
         self.length_field.set(self.length)
         self.length_field.unit_label.configure(text=self.unit)
         self.samples_field.set(self.samples)
+        self.power_field.set(self.input_power)
+        self.gamma_field.set(self.gamma[self.mode_key])
+        self.gamma_field.unit_label.configure(text=GAMMA_UNIT[self.mode_key])
+        self._update_controls()
         self._fill_table()
         self.run()
 
+    @property
+    def mode_key(self) -> str:
+        return "geometry" if self.physical_units else "topology"
+
+    @property
+    def gamma_per_z(self) -> float:
+        """γ in 1/(W · unit of z), as the solver needs it."""
+        return self.gamma[self.mode_key] * GAMMA_TO_SOLVER[self.mode_key]
+
     def launch_field(self) -> np.ndarray:
+        """Launched core amplitudes. With the nonlinearity on, |a|² is in watts."""
         amp, phase = self.launch[self.basis.get()]
         coeffs = amp * np.exp(1j * np.deg2rad(phase))
         field = self.modes.vectors @ coeffs if self.basis.get() == "modes" else coeffs
         norm = np.linalg.norm(field)
-        if self.normalise.get() and norm > 0:
+        if norm > 0 and self.nonlinear.get():
+            field = field * np.sqrt(self.input_power) / norm
+        elif norm > 0 and self.normalise.get():
             field = field / norm
         return field
 
@@ -238,10 +325,38 @@ class PropagationWindow(AnalysisWindow):
     def run(self) -> None:
         self._run_job = None
         self.z = np.linspace(0, self.length, self.samples)
-        self.power = np.abs(physics.propagate(self.C, self.launch_field(), self.z)) ** 2
+        a0 = self.launch_field()
+        if self.nonlinear.get():
+            amplitudes = self._propagate_nonlinear(a0)
+        else:
+            amplitudes = physics.propagate(self.C, a0, self.z)
+        self.power = np.abs(amplitudes) ** 2
         self.frame = min(self.frame, self.samples - 1)
         self.slider.configure(to=self.samples - 1)
         self._draw()
+
+    def _propagate_nonlinear(self, a0: np.ndarray) -> np.ndarray:
+        dz = self.z[1] - self.z[0] if len(self.z) > 1 else 0.0
+        substeps = physics.nonlinear_substeps(self.C, self.gamma_per_z, self.input_power, dz)
+        affordable = max(1, physics.MAX_NONLINEAR_STEPS // max(len(self.z) - 1, 1))
+        if substeps > affordable:
+            substeps = affordable
+            self.app.flash_error(
+                "Very strong nonlinearity for this length: results may be inaccurate. "
+                "Shorten the length or lower the power."
+            )
+        self.configure(cursor="watch")
+        self.update_idletasks()
+        try:
+            return physics.propagate_nonlinear(self.C, a0, self.z, self.gamma_per_z, substeps)
+        finally:
+            self.configure(cursor="")
+
+    @property
+    def power_label(self) -> str:
+        if self.nonlinear.get():
+            return "Power (W)"
+        return "Power (fraction of input)" if self.normalise.get() else "Power"
 
     # ── Drawing ──────────────────────────────────────────────────────────────
 
@@ -254,48 +369,27 @@ class PropagationWindow(AnalysisWindow):
     def _draw(self) -> None:
         fig = self.plot.figure
         fig.clear()
+        heatmap = self.view.get() == "heatmap"
+        top = 0.93 if heatmap else 0.86  # curves need room for a legend above the plot
+        space = 0.25 if heatmap else 0.08  # the heatmap's colour bar needs room on its right
         grid = fig.add_gridspec(
-            1, 2, width_ratios=[1.55, 1], left=0.07, right=0.98, top=0.86, bottom=0.11, wspace=0.08
+            1, 2, width_ratios=[1.55, 1], left=0.07, right=0.98, top=top, bottom=0.11, wspace=space
         )
         self.ax_power = fig.add_subplot(grid[0])
         self.ax_cross = fig.add_subplot(grid[1])
         peak = max(self.power.max(), 1e-300)
 
-        ax = self.ax_power
         colours = self._line_colours()
-        muted = [
-            np.column_stack([self.z, self.power[i]]) for i in range(self.n) if i not in colours
-        ]
-        if muted:
-            ax.add_collection(
-                LineCollection(muted, colors=plotting.MUTED_SERIES, linewidths=0.8, zorder=1)
-            )
-        handles = []
-        for i, colour in colours.items():
-            handles += ax.plot(self.z, self.power[i], color=colour, lw=1.8, label=f"Core {i}")
-        ax.set_xlim(0, self.length)
-        ax.set_ylim(0, 1.05 * peak if self.power.any() else 1)
-        ax.set_xlabel(f"z ({self.unit})" if self.unit else "z")
-        ax.set_ylabel("Power (fraction of input)" if self.normalise.get() else "Power")
-        ax.grid(axis="y")
-        if muted:
-            handles.append(Line2D([], [], color=plotting.MUTED_SERIES, lw=1, label="Other cores"))
-        if handles:
-            ax.legend(
-                handles=handles,
-                loc="lower left",
-                bbox_to_anchor=(0, 1.01),
-                ncols=min(len(handles), 5),
-                fontsize=8,
-                handlelength=1.5,
-            )
-        self.cursor = ax.axvline(0, color=plotting.TEXT, lw=1, ls=(0, (4, 3)), zorder=3)
+        if self.view.get() == "heatmap":
+            self._draw_heatmap(colours, peak)
+        else:
+            self._draw_curves(colours, peak)
         if not self.power.any():
-            ax.text(
+            self.ax_power.text(
                 0.5,
                 0.5,
                 "The launched field is zero.\nSet an amplitude on the left.",
-                transform=ax.transAxes,
+                transform=self.ax_power.transAxes,
                 ha="center",
                 va="center",
                 color=plotting.TEXT_SECONDARY,
@@ -322,6 +416,94 @@ class PropagationWindow(AnalysisWindow):
         self._background = None
         self._show_frame()
         self.plot.draw()
+
+    def _draw_curves(self, colours: dict[int, str], peak: float) -> None:
+        """One line per core; uncoloured cores in grey."""
+        ax = self.ax_power
+        muted = [
+            np.column_stack([self.z, self.power[i]]) for i in range(self.n) if i not in colours
+        ]
+        if muted:
+            ax.add_collection(
+                LineCollection(muted, colors=plotting.MUTED_SERIES, linewidths=0.8, zorder=1)
+            )
+        handles = []
+        for i, colour in colours.items():
+            handles += ax.plot(self.z, self.power[i], color=colour, lw=1.8, label=f"Core {i}")
+        ax.set_xlim(0, self.length)
+        ax.set_ylim(0, 1.05 * peak if self.power.any() else 1)
+        ax.set_xlabel(self.z_label_text)
+        ax.set_ylabel(self.power_label)
+        ax.grid(axis="y")
+        if muted:
+            handles.append(Line2D([], [], color=plotting.MUTED_SERIES, lw=1, label="Other cores"))
+        if handles:
+            ax.legend(
+                handles=handles,
+                loc="lower left",
+                bbox_to_anchor=(0, 1.01),
+                ncols=min(len(handles), 5),
+                fontsize=8,
+                handlelength=1.5,
+            )
+        self.cursor = ax.axvline(0, color=plotting.TEXT, lw=1, ls=(0, (4, 3)), zorder=3)
+
+    def _draw_heatmap(self, colours: dict[int, str], peak: float) -> None:
+        """One lane per core along z, coloured by power (linear or in dB below the peak).
+
+        Blank gaps between the lanes make clear that each row is a separate core,
+        not a continuous field.
+        """
+        ax = self.ax_power
+        if self.log_scale.get():
+            data = 10 * np.log10(np.maximum(self.power / peak, 10 ** (LOG_FLOOR_DB / 10)))
+            limits, label = (LOG_FLOOR_DB, 0), "Power (dB below peak)"
+        else:
+            data, limits, label = self.power, (0, peak), self.power_label
+        image = ax.imshow(
+            data,
+            aspect="auto",
+            origin="upper",
+            extent=(0, self.length, self.n - 0.5, -0.5),
+            cmap=plotting.POWER_CMAP,
+            vmin=limits[0],
+            vmax=limits[1],
+        )
+        gap = lane_gap(self.n)
+        if gap and self.n > 1:
+            ax.barh(
+                np.arange(self.n - 1) + 0.5,
+                self.length,
+                height=gap,
+                color=plotting.SURFACE,
+                linewidth=0,
+                zorder=2,
+            )
+        bar = self.plot.figure.colorbar(image, ax=ax, pad=0.015, fraction=0.04)
+        bar.set_label(label)
+        bar.outline.set_visible(False)
+        ax.set_xlabel(self.z_label_text)
+        ax.set_ylabel("Core")
+        ax.yaxis.set_major_locator(MaxNLocator(nbins=min(self.n, 30), integer=True))
+        for spine in ax.spines.values():
+            spine.set_visible(False)
+        # Coloured squares left of the rows link highlighted cores to the cross-section.
+        if colours and self.n > 1:
+            ax.scatter(
+                np.full(len(colours), -0.012),
+                list(colours),
+                c=list(colours.values()),
+                marker="s",
+                s=22,
+                transform=blended_transform_factory(ax.transAxes, ax.transData),
+                clip_on=False,
+                zorder=4,
+            )
+        self.cursor = ax.axvline(0, color=plotting.SELECTION, lw=1.5, zorder=3)
+
+    @property
+    def z_label_text(self) -> str:
+        return f"z ({self.unit})" if self.unit else "z"
 
     def _show_frame(self) -> None:
         i = self.frame
@@ -485,6 +667,47 @@ class PropagationWindow(AnalysisWindow):
         self.length_field.set(self.length, force=True)
         self.schedule_run()
 
+    def _on_view_change(self) -> None:
+        self._update_controls()
+        self._draw()
+
+    def _on_nonlinear_toggle(self) -> None:
+        self._update_controls()
+        self.schedule_run()
+
+    def _set_input_power(self, value: float) -> None:
+        self.input_power = value
+        self._update_controls()
+        self.schedule_run()
+
+    def _set_gamma(self, value: float) -> None:
+        self.gamma[self.mode_key] = value
+        self._update_controls()
+        self.schedule_run()
+
+    def _update_controls(self) -> None:
+        """Enable only the options that apply, and describe the nonlinear regime."""
+        nonlinear = self.nonlinear.get()
+        set_enabled(self.normalise_check, not nonlinear)
+        set_enabled(self.power_field.entry, nonlinear)
+        set_enabled(self.gamma_field.entry, nonlinear)
+        set_enabled(self.log_check, self.view.get() == "heatmap")
+        self.nonlinear_info.configure(text=self._nonlinear_summary() if nonlinear else "")
+
+    def _nonlinear_summary(self) -> str:
+        """Nonlinear length and P / P_crit, where P_crit = 4κ/γ switches a two-core coupler."""
+        rate = self.gamma_per_z * self.input_power  # γP, per unit of z
+        if rate <= 0:
+            return "γ = 0: propagation is linear."
+        length = 1 / rate
+        text = "Nonlinear length 1/(γP): " + (
+            format_length(length) if self.physical_units else f"{length:.3g}"
+        )
+        kappa = np.abs(self.C - np.diag(np.diag(self.C))).max() if self.n > 1 else 0.0
+        if kappa > 0:
+            text += f"\nγP / 4κmax = {rate / (4 * kappa):.3g}  (≈1: two-core switching power)"
+        return text
+
     def _set_samples(self, value: float) -> None:
         self.samples = int(value)
         self.schedule_run()
@@ -513,9 +736,8 @@ class PropagationWindow(AnalysisWindow):
         )
         if not name:
             return
-        header = ",".join(
-            [f"z ({self.unit})" if self.unit else "z"] + [f"P{i}" for i in range(self.n)]
-        )
+        unit = " (W)" if self.nonlinear.get() else ""
+        header = ",".join([self.z_label_text] + [f"P{i}{unit}" for i in range(self.n)])
         np.savetxt(
             name,
             np.column_stack([self.z, self.power.T]),

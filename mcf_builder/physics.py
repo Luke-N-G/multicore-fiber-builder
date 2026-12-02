@@ -3,6 +3,10 @@
 Conventions
 -----------
 Core amplitudes a(z) obey  da/dz = -i C a,  with C real and symmetric.
+With the optional Kerr nonlinearity every core also picks up a phase
+proportional to its own power:  da/dz = -i (C a + gamma |a|^2 a),  with |a|^2
+in watts and gamma in 1/(W * length unit). gamma > 0 raises the propagation
+constant of a core, as a higher index would.
 
 * Topology mode: C holds the couplings typed by the user (arbitrary units);
   the diagonal is zero.
@@ -229,6 +233,59 @@ def propagate(C: np.ndarray, a0: np.ndarray, z: np.ndarray) -> np.ndarray:
     betas, vectors = np.linalg.eigh(C)
     coeffs = vectors.T @ np.asarray(a0, dtype=complex)
     return vectors @ (coeffs[:, None] * np.exp(-1j * np.outer(betas, z)))
+
+
+MAX_NONLINEAR_STEPS = 400_000  # cap on split-step steps for one propagation
+
+
+def nonlinear_substeps(C: np.ndarray, gamma: float, power: float, dz: float) -> int:
+    """Split steps per output sample so the solution is accurate to ~1e-4.
+
+    Each step may add at most 0.01 rad of nonlinear phase (gamma * total power
+    bounds every core's |a|^2) and 0.1 rad of coupling phase.
+    """
+    betas = np.linalg.eigvalsh(C)
+    coupling_rate = np.ptp(betas) if len(betas) > 1 else 0.0
+    step = min(0.01 / max(abs(gamma) * power, 1e-300), 0.1 / max(coupling_rate, 1e-300))
+    return max(1, int(np.ceil(dz / step)))
+
+
+def propagate_nonlinear(
+    C: np.ndarray, a0: np.ndarray, z: np.ndarray, gamma: float, substeps: int | None = None
+) -> np.ndarray:
+    """Core amplitudes a(z) with Kerr nonlinearity, as an (N, len(z)) complex array.
+
+    Symmetric split-step method: half a coupling step (exact, via the
+    eigenvectors of C), the full nonlinear phase step, another half coupling
+    step. Both parts conserve power exactly. `z` must start at 0 and be evenly
+    spaced; `substeps` (steps per sample) defaults to nonlinear_substeps().
+    """
+    a = np.asarray(a0, dtype=complex).copy()
+    out = np.empty((len(a), len(z)), dtype=complex)
+    out[:, 0] = a
+    if len(z) < 2:
+        return out
+    dz = z[1] - z[0]
+    if substeps is None:
+        power = float(np.sum(np.abs(a) ** 2))
+        substeps = nonlinear_substeps(C, gamma, power, dz)
+    h = dz / substeps
+
+    betas, vectors = np.linalg.eigh(C)
+
+    def coupling_step(length):  # exp(-i C length) as a matrix
+        return (vectors * np.exp(-1j * betas * length)) @ vectors.T
+
+    half, full = coupling_step(h / 2), coupling_step(h)
+    for k in range(1, len(z)):
+        a = half @ a
+        for _ in range(substeps - 1):
+            a *= np.exp(-1j * gamma * h * np.abs(a) ** 2)
+            a = full @ a  # two consecutive half steps merged into one
+        a *= np.exp(-1j * gamma * h * np.abs(a) ** 2)
+        a = half @ a
+        out[:, k] = a
+    return out
 
 
 def suggested_length(C: np.ndarray) -> float:

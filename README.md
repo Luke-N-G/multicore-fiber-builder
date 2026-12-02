@@ -19,7 +19,7 @@ Design coupled-core structures either by defining the topology and couplings by 
 - Analysis windows:
   - **Coupling matrix**: heatmap and table, copy or export to CSV
   - **Supermodes**: list, single-mode view and gallery of all modes
-  - **Propagation**: launch per core or per supermode (amplitude and phase), power versus z, animated cross-section, CSV export
+  - **Propagation**: launch per core or per supermode (amplitude and phase), power versus z as curves or as a heatmap with one lane per core (linear or dB), animated cross-section, optional Kerr nonlinearity, CSV export
 
 ---
 
@@ -99,7 +99,15 @@ The buttons at the top right open **Coupling matrix** (Ctrl+K), **Supermodes** (
 
 Supermodes are numbered M0, M1, … from the highest β, so M0 is the in-phase fundamental.
 
-In the propagation window, choose the launch condition per core or per supermode, set the length (or press **Auto**), and press **Play** (or Space).
+In the propagation window, choose the launch condition per core or per supermode, set the length (or press **Auto**), and press **Play** (or Space). **Show power as** switches between curves and a heatmap with one lane per core along z: the darker a lane, the more power that core carries there. An optional logarithmic colour scale (dB below the peak) makes weak power visible.
+
+### Kerr nonlinearity
+
+Tick **Kerr nonlinearity** in the propagation window (off by default) and set the **input power** (W) and the nonlinear coefficient **γ**. Each core then also gains the phase γ|A|² per unit length:
+
+da/dz = −i (C a + γ |a|² a),  with |a|² in watts.
+
+γ is entered in 1/(W·km) in geometry mode (z in metres) and in 1/(W·z unit) in topology mode. The launched field is scaled to the input power, and powers are shown in watts. The equations are solved with a symmetric split-step method that conserves power exactly. The window shows the nonlinear length 1/(γP) and γP/4κ; a value near 1 is the switching power of a two-core coupler.
 
 Example designs are in `examples/`.
 
@@ -173,7 +181,6 @@ ruff format .   # format
 
 ## Roadmap
 
-- Nonlinear coupling
 - Coupling between higher-order modes (multimode cores)
 - Fibre bending and twist
 

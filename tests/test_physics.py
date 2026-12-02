@@ -149,3 +149,43 @@ def test_check_design_reports_non_guiding_core():
     design.cores[0].n_core = 1.40
     with pytest.raises(ValueError, match="Core 0"):
         physics.check_design(design)
+
+
+def test_nonlinear_single_core_self_phase():
+    z = np.linspace(0, 5, 51)
+    a = physics.propagate_nonlinear(np.zeros((1, 1)), np.array([2.0]), z, gamma=0.3)
+    assert np.allclose(np.abs(a[0]) ** 2, 4.0)
+    assert np.allclose(a[0], 2.0 * np.exp(-1j * 0.3 * 4.0 * z))
+
+
+def test_nonlinear_matches_linear_when_gamma_is_zero():
+    lat = lattices.hexagonal(1, 1.0)
+    C = physics.topology_matrix(7, {e: 1.0 for e in lat.edges})
+    a0 = np.zeros(7, dtype=complex)
+    a0[1] = 1
+    z = np.linspace(0, 4, 41)
+    assert np.allclose(
+        physics.propagate_nonlinear(C, a0, z, 0.0, substeps=1), physics.propagate(C, a0, z)
+    )
+
+
+@pytest.mark.parametrize("ratio", [0.5, 2.0])
+def test_nonlinear_coupler_matches_jensen_solution(ratio):
+    """Two-core Kerr coupler: P1 = P/2 (1 + cn(2kz | m)), m = (P/Pc)^2, Pc = 4k/gamma."""
+    from scipy.special import ellipj
+
+    kappa, gamma = 1.0, 1.0
+    power = ratio * 4 * kappa / gamma
+    C = np.array([[0.0, kappa], [kappa, 0.0]])
+    z = np.linspace(0, 6, 121)
+    a = physics.propagate_nonlinear(C, np.array([np.sqrt(power), 0]), z, gamma)
+    p = np.abs(a) ** 2
+    assert np.allclose(p.sum(axis=0), power)  # power is conserved
+    m = ratio**2
+    if m < 1:
+        cn = ellipj(2 * kappa * z, m)[1]
+    else:  # cn(u | m) for m > 1 equals dn(u sqrt(m) | 1/m)
+        cn = ellipj(2 * kappa * z * np.sqrt(m), 1 / m)[2]
+    assert np.allclose(p[0], power / 2 * (1 + cn), atol=2e-3 * power)
+    if ratio > 1:
+        assert p[0].min() > power / 2  # above critical power the light stays put
