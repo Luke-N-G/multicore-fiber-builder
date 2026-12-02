@@ -1,6 +1,6 @@
 [project]
 name = "mcf-builder"
-version = "2.2.2"
+version = "2.3.0"
 description = "Interactive GUI for building and analysing multicore fibres"
 readme = "README.md"
 license = { text = "MIT" }
@@ -20,6 +20,9 @@ mcf-builder = "mcf_builder.ui.app:main"
 
 [tool.setuptools]
 packages = ["mcf_builder", "mcf_builder.ui"]
+
+[tool.setuptools.package-data]
+"mcf_builder.ui" = ["icon.png", "icon.ico"]
 
 [tool.ruff]
 line-length = 100

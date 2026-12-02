@@ -187,6 +187,7 @@ mcf_builder/
     widgets.py, theme.py, analysis.py, selection.py   small helpers
 tests/                  pytest suite for the model, lattices, physics, pulses and sweeps
 examples/               example designs
+tools/make_icon.py      draws the application icon (mcf_builder/ui/icon.png, icon.ico)
 app.py                  previous single-file version (backup)
 ```
 
