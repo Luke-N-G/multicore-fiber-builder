@@ -16,9 +16,11 @@ from matplotlib.lines import Line2D
 from .. import plotting, sweeps
 from .analysis import AnalysisWindow
 from .widgets import FigurePanel, NumberField, ScrollableFrame
+from .worker import Worker
 
 MAX_COLOURED = len(plotting.SERIES)
 SCALAR_UNITS = {"kappa": "1/m", "length": "m"}
+QUICK_SWEEP = 200_000  # points × cores² below which a sweep runs without a thread
 
 
 def default_range(design, parameter: str) -> tuple[float, float]:
@@ -49,12 +51,19 @@ class SweepWindow(AnalysisWindow):
         self.target = saved.get("target")
         self.solutions: list[float] = []
         self.result = None
+        self.error = None
+        self.worker = Worker(self)
 
         self.columnconfigure(1, weight=1)
         self.rowconfigure(0, weight=1)
         self._build_controls()
         self.plot = FigurePanel(self, figsize=(7, 5))
-        self.plot.grid(row=0, column=1, sticky="nsew", padx=(0, 12), pady=12)
+        self.plot.grid(row=0, column=1, sticky="nsew", padx=(0, 12), pady=(12, 0))
+        status = ttk.Frame(self, padding=(0, 4, 12, 8))
+        status.grid(row=1, column=1, sticky="ew")
+        self.status = ttk.Label(status, style="Muted.TLabel")
+        self.status.pack(side="left")
+        self.cancel_button = ttk.Button(status, text="Cancel", command=self._cancel)
         self.refresh()
 
     # ── Layout ───────────────────────────────────────────────────────────────
@@ -213,19 +222,66 @@ class SweepWindow(AnalysisWindow):
         self.points_field.set(self.points, force=True)
         current = sweeps.current_value(self.design, self.parameter.get())
         self.current_label.configure(text=f"Current value: {current:.6g} {self.unit}".strip())
+        values = np.linspace(min(self.start, self.stop), max(self.start, self.stop), self.points)
+        parameter, output, target = self.parameter.get(), self.output.get(), self.target
+        design = self.design.copy()  # the calculation may run while the design is edited
+
+        def calculation(progress=None):
+            result = sweeps.sweep(design, parameter, values, progress)
+            solutions = []
+            if target is not None and output in sweeps.SCALAR_OUTPUTS:
+                solutions = sweeps.find_values(design, parameter, output, target, result)
+            return result, solutions
+
+        if self.points * design.n_cores**2 <= QUICK_SWEEP:
+            self.worker.cancel()
+            try:
+                self._finish(calculation())
+            except ValueError as error:
+                self._failed(error)
+            return
+        self.apply_button.state(["disabled"])
+        self.status.configure(text="Calculating…")
+        self.cancel_button.pack(side="left", padx=(8, 0))
+        self.worker.start(
+            calculation,
+            self._finish,
+            on_error=self._failed,
+            on_progress=lambda f: self.status.configure(text=f"Calculating… {100 * f:.0f}%"),
+        )
+
+    def _finish(self, outcome) -> None:
+        self.result, solutions = outcome
         self.error = None
-        try:
-            values = np.linspace(
-                min(self.start, self.stop), max(self.start, self.stop), self.points
-            )
-            self.result = sweeps.sweep(self.design, self.parameter.get(), values)
-        except ValueError as error:
-            self.result, self.error = None, str(error)
+        self._done()
         self._update_target_section()
-        if self.target is not None and self.result is not None:
-            self._find(redraw=False)
+        self._show_solutions(solutions)
         self._store()
         self._draw()
+
+    def _failed(self, error: BaseException) -> bool:
+        """A value made a core non-guiding: explain in the plot."""
+        if not isinstance(error, ValueError):
+            return False
+        self.result, self.error, self.solutions = None, str(error), []
+        self._done()
+        self._update_target_section()
+        self._store()
+        self._draw()
+        return True
+
+    def _done(self) -> None:
+        self.status.configure(text="")
+        self.cancel_button.pack_forget()
+
+    def _cancel(self) -> None:
+        self.worker.cancel()
+        self.cancel_button.pack_forget()
+        self.status.configure(text="Cancelled: the plot shows the previous sweep.")
+
+    def close(self) -> None:
+        self.worker.cancel()
+        super().close()
 
     def _update_target_section(self) -> None:
         output = self.output.get()
@@ -244,13 +300,21 @@ class SweepWindow(AnalysisWindow):
             self.solution_label.configure(text="")
         self.apply_button.state(["!disabled"] if scalar and self.solutions else ["disabled"])
 
-    def _find(self, redraw: bool = True) -> None:
+    def _find(self) -> None:
         output = self.output.get()
         if self.result is None or self.target is None or output not in sweeps.SCALAR_OUTPUTS:
             return
-        self.solutions = sweeps.find_values(
+        solutions = sweeps.find_values(
             self.design, self.parameter.get(), output, self.target, self.result
         )
+        self._show_solutions(solutions)
+        self._store()
+        self._draw()
+
+    def _show_solutions(self, solutions: list[float]) -> None:
+        self.solutions = solutions
+        if self.target is None or self.output.get() not in sweeps.SCALAR_OUTPUTS:
+            return
         if self.solutions:
             values = ", ".join(f"{v:.6g}" for v in self.solutions)
             self.solution_label.configure(text=f"Found: {values} {self.unit}".strip())
@@ -259,9 +323,6 @@ class SweepWindow(AnalysisWindow):
                 text="Not reached within the swept range; widen the range."
             )
         self.apply_button.state(["!disabled"] if self.solutions else ["disabled"])
-        self._store()
-        if redraw:
-            self._draw()
 
     def _apply(self) -> None:
         """Set the design to the solution closest to its current value (one undo step)."""

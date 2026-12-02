@@ -25,12 +25,16 @@ from dataclasses import dataclass, replace
 from functools import lru_cache
 
 import numpy as np
-from scipy.optimize import brentq
-from scipy.special import i0e, i1e, j0, j1, k0, k0e, k1
 
 from .model import Core, FiberDesign, GeometrySettings
 
 LP11_CUTOFF_V = 2.404825557695773  # first zero of J0: above it the core is multimode
+# SciPy is imported inside the functions that need it: topology-mode designs never
+# do, and the application starts faster.
+
+
+class Cancelled(Exception):
+    """Raised by a progress callback to stop a long calculation."""
 
 
 # ── Single-core LP01 mode ────────────────────────────────────────────────────
@@ -60,6 +64,8 @@ def lp01_mode(radius_um: float, n_core: float, n_cladding: float, wavelength_um:
         )
     if radius_um <= 0 or wavelength_um <= 0:
         raise ValueError("Core radius and wavelength must be positive.")
+    from scipy.optimize import brentq
+    from scipy.special import j0, j1, k0, k1
 
     k0_um = 2 * np.pi / wavelength_um
     V = k0_um * radius_um * np.sqrt(n_core**2 - n_cladding**2)
@@ -99,24 +105,40 @@ def core_mode(core: Core, settings: GeometrySettings) -> CoreMode:
 
 def lp01_profile(mode: CoreMode, radius_um: float, r_um: np.ndarray) -> np.ndarray:
     """LP01 field at distance r from the core centre, normalised to ∫ψ² dA = 1 (in µm²)."""
+    from scipy.special import j0, k0, k1
+
     U, W = mode.U, mode.W
     rho = np.asarray(r_um, dtype=float) / radius_um
-    inside = j0(U * np.minimum(rho, 1.0)) / j0(U)
-    outside = k0(W * np.maximum(rho, 1.0)) / k0(W)
+    field = np.empty_like(rho)
+    inside = rho < 1
+    field[inside] = j0(U * rho[inside]) / j0(U)  # each branch only where it applies
+    field[~inside] = k0(W * rho[~inside]) / k0(W)
     norm = np.pi * radius_um**2 * (mode.V * k1(W) / (U * k0(W))) ** 2
-    return np.where(rho < 1, inside, outside) / np.sqrt(norm)
+    return field / np.sqrt(norm)
+
+
+FIELD_CUTOFF = 1e-4  # relative field level below which a core's field is set to zero
 
 
 def field_basis(design: FiberDesign, x_um: np.ndarray, y_um: np.ndarray) -> np.ndarray:
     """Each core's normalised LP01 field on the grid (x, y): shape (N, len(y), len(x)).
 
     A superposition sum_i a_i * basis[i] is the transverse field of the fibre.
+    Each field is evaluated only in the square around its core where it is
+    above FIELD_CUTOFF of its peak (the evanescent tail decays exponentially).
     """
-    X, Y = np.meshgrid(x_um, y_um)
-    basis = np.empty((design.n_cores, len(y_um), len(x_um)))
+    x_um, y_um = np.asarray(x_um, float), np.asarray(y_um, float)
+    basis = np.zeros((design.n_cores, len(y_um), len(x_um)))
     for i, core in enumerate(design.cores):
         mode = core_mode(core, design.geometry)
-        basis[i] = lp01_profile(mode, core.radius_um, np.hypot(X - core.x, Y - core.y))
+        # K0(W r/a) ~ exp(-W r/a): the tail drops below the cutoff after ~ln(1/cutoff)/W radii.
+        reach = core.radius_um * (1 + (np.log(1 / FIELD_CUTOFF) + 2) / mode.W)
+        xs = slice(*np.searchsorted(x_um, [core.x - reach, core.x + reach]))
+        ys = slice(*np.searchsorted(y_um, [core.y - reach, core.y + reach]))
+        if xs.start == xs.stop or ys.start == ys.stop:
+            continue
+        r = np.hypot(x_um[None, xs] - core.x, y_um[ys, None] - core.y)
+        basis[i, ys, xs] = lp01_profile(mode, core.radius_um, r)
     return basis
 
 
@@ -146,32 +168,44 @@ def geometry_matrix(positions_um: np.ndarray, cores: list[Core], settings: Geome
     return C
 
 
+MAX_DECAY_EXPONENT = 40.0  # pairs whose evanescent overlap is below e^-40 get kappa = 0
+
+
 def coupling_coefficients(positions_um: np.ndarray, cores: list[Core], settings: GeometrySettings):
     """Return (kappa, beta) in 1/m.
 
     kappa[i, j] couples core j's mode into core i (not exactly symmetric when
-    the cores differ); its diagonal is meaningless. beta[i] is core i's LP01
+    the cores differ); its diagonal is zero. beta[i] is core i's LP01
     propagation constant.
-    """
-    modes = [core_mode(c, settings) for c in cores]
 
-    a = np.array([c.radius_um for c in cores]) * 1e-6  # m
-    n1 = np.array([c.n_core for c in cores])
+    The Bessel functions are evaluated once per pair of core types and, for
+    the distance-dependent factor, only for pairs close enough to matter.
+    """
+    from scipy.special import i0e, i1e, j0, j1, k0, k0e, k1
+
+    n = len(cores)
+    # Distinct (radius, index) combinations: usually just one.
+    kinds, kind_of = np.unique(
+        np.array([(c.radius_um, c.n_core) for c in cores], dtype=float), axis=0, return_inverse=True
+    )
+    kind_of = np.ravel(kind_of)
+    modes = [
+        lp01_mode(float(r), float(n1), settings.n_cladding, settings.wavelength_um)
+        for r, n1 in kinds
+    ]
+    a = kinds[:, 0] * 1e-6  # m
+    n1 = kinds[:, 1]
     U = np.array([m.U for m in modes])
     W = np.array([m.W for m in modes])
     V = np.array([m.V for m in modes])
-    beta = np.array([m.beta for m in modes])
+    beta_kind = np.array([m.beta for m in modes])
     k0_m = 2 * np.pi / (settings.wavelength_um * 1e-6)
 
-    xy = positions_um * 1e-6
-    d = np.hypot(*(xy[:, None, :] - xy[None, :, :]).transpose(2, 0, 1))
-    d = np.maximum(d, 1e-12)  # coincident cores: avoid log(0); flagged elsewhere
-
-    # Row i = core whose index step perturbs the field, column j = source mode.
+    # Per pair of kinds. Row = kind whose index step perturbs the field (i),
+    # column = kind of the source mode (j).
     a_i, U_i = a[:, None], U[:, None]
     alpha_i = U_i / a_i
     gamma_j = (W / a)[None, :]
-
     # Overlap of core j's evanescent field with core i's field over core i
     # (Graf's addition theorem; exponentially scaled Bessel functions keep it
     # finite for large separations).
@@ -180,13 +214,32 @@ def coupling_coefficients(positions_um: np.ndarray, cores: list[Core], settings:
         * a_i
         / (alpha_i**2 + gamma_j**2)
     )
-    decay = k0e(gamma_j * d) * np.exp(gamma_j * (a_i - d))
-    overlap = 2 * np.pi * radial * decay / (j0(U_i) * k0(W)[None, :])
-
     norm = np.pi * a**2 * (V * k1(W) / (U * k0(W))) ** 2  # ∫ψ² dA of each mode
-    prefactor = k0_m**2 * (n1**2 - settings.n_cladding**2) / (2 * beta)
-    kappa = prefactor[:, None] * overlap / np.sqrt(np.outer(norm, norm))
-    return kappa, beta
+    prefactor = k0_m**2 * (n1**2 - settings.n_cladding**2) / (2 * beta_kind)
+    factor = (
+        prefactor[:, None]
+        * 2
+        * np.pi
+        * radial
+        / (j0(U_i) * k0(W)[None, :])
+        / np.sqrt(np.outer(norm, norm))
+    )
+
+    # Per pair of cores, only where the decay exp(-gamma (d - a)) is not negligible.
+    xy = np.asarray(positions_um, float) * 1e-6
+    d = np.hypot(*(xy[:, None, :] - xy[None, :, :]).transpose(2, 0, 1))
+    ki, kj = kind_of[:, None], kind_of[None, :]
+    g = (W / a)[kj]  # (1, N) -> broadcast
+    exponent = g * (d - a[ki])
+    close = exponent < MAX_DECAY_EXPONENT
+    np.fill_diagonal(close, False)
+    i, j = np.nonzero(close)
+    dij = np.maximum(d[i, j], 1e-12)  # coincident cores: avoid log(0); flagged elsewhere
+    gj = (W / a)[kind_of[j]]
+    decay = k0e(gj * dij) * np.exp(gj * (a[kind_of[i]] - dij))
+    kappa = np.zeros((n, n))
+    kappa[i, j] = factor[kind_of[i], kind_of[j]] * decay
+    return kappa, beta_kind[kind_of]
 
 
 SPEED_OF_LIGHT = 299_792_458.0  # m/s
@@ -283,22 +336,65 @@ def propagate(C: np.ndarray, a0: np.ndarray, z: np.ndarray) -> np.ndarray:
 
 
 MAX_NONLINEAR_STEPS = 400_000  # cap on split-step steps for one propagation
+KERR_PHASE_PER_STEP = 0.01  # rad
+# Bound on the accumulated split-step error estimate. The estimate is a worst
+# case (all power in one core, errors adding up coherently); 0.1 gives power
+# errors of 1e-6–1e-4 in practice, like the 0.01 rad Kerr phase limit.
+SPLITTING_TOLERANCE = 0.1
 
 
-def nonlinear_substeps(C: np.ndarray, gamma: float, power: float, dz: float) -> int:
-    """Split steps per output sample so the solution is accurate to ~1e-4.
+def kerr_commutator(C: np.ndarray) -> float:
+    """max_i ‖[C, [C, P_i]]‖ with P_i the projector on core i (Frobenius norm).
 
-    Each step may add at most 0.01 rad of nonlinear phase (gamma * total power
-    bounds every core's |a|^2) and 0.1 rad of coupling phase.
+    The split-step error per step is ~ h³ γ|a|² times this. Unlike the
+    spread of the supermode β, it ignores detuning between uncoupled cores,
+    which commutes with the Kerr step.
     """
-    betas = np.linalg.eigvalsh(C)
-    coupling_rate = np.ptp(betas) if len(betas) > 1 else 0.0
-    step = min(0.01 / max(abs(gamma) * power, 1e-300), 0.1 / max(coupling_rate, 1e-300))
-    return max(1, int(np.ceil(dz / step)))
+    if len(C) < 2:
+        return 0.0
+    C = C - np.mean(np.diag(C)) * np.eye(len(C))  # the norm is shift-invariant
+    C2 = C @ C
+    d3 = np.einsum("ij,ji->i", C2, C)  # diagonal of C³
+    squared = 2 * np.sum(C2**2, axis=0) + 6 * np.diag(C2) ** 2 - 8 * np.diag(C) * d3
+    return float(np.sqrt(max(squared.max(), 0.0)))
+
+
+def kerr_step_size(C: np.ndarray, gamma: float, power: float, length: float) -> float:
+    """Largest split step for Kerr propagation over `length` (inf if linear).
+
+    Each step adds at most KERR_PHASE_PER_STEP of nonlinear phase, and the
+    splitting error estimate accumulated over the whole length,
+    ~ length h² γP E/12 with E = kerr_commutator(C), stays below
+    SPLITTING_TOLERANCE.
+    """
+    nonlinear = abs(gamma) * power
+    if nonlinear <= 0:
+        return np.inf
+    rate = nonlinear / KERR_PHASE_PER_STEP
+    E = kerr_commutator(C)
+    if E > 0:
+        rate = max(rate, np.sqrt(max(length, 0.0) * nonlinear * E / (12 * SPLITTING_TOLERANCE)))
+    return 1.0 / rate
+
+
+def nonlinear_substeps(
+    C: np.ndarray, gamma: float, power: float, dz: float, length: float | None = None
+) -> int:
+    """Split steps per output sample of spacing dz, for a propagation over `length`.
+
+    `power` is the total power, which bounds every core's |a|².
+    """
+    step = kerr_step_size(C, gamma, power, dz if length is None else length)
+    return max(1, int(np.ceil(dz / step))) if np.isfinite(step) else 1
 
 
 def propagate_nonlinear(
-    C: np.ndarray, a0: np.ndarray, z: np.ndarray, gamma: float, substeps: int | None = None
+    C: np.ndarray,
+    a0: np.ndarray,
+    z: np.ndarray,
+    gamma: float,
+    substeps: int | None = None,
+    progress=None,
 ) -> np.ndarray:
     """Core amplitudes a(z) with Kerr nonlinearity, as an (N, len(z)) complex array.
 
@@ -306,6 +402,7 @@ def propagate_nonlinear(
     eigenvectors of C), the full nonlinear phase step, another half coupling
     step. Both parts conserve power exactly. `z` must start at 0 and be evenly
     spaced; `substeps` (steps per sample) defaults to nonlinear_substeps().
+    `progress(fraction)`, if given, is called regularly and may raise Cancelled.
     """
     a = np.asarray(a0, dtype=complex).copy()
     out = np.empty((len(a), len(z)), dtype=complex)
@@ -315,7 +412,7 @@ def propagate_nonlinear(
     dz = z[1] - z[0]
     if substeps is None:
         power = float(np.sum(np.abs(a) ** 2))
-        substeps = nonlinear_substeps(C, gamma, power, dz)
+        substeps = nonlinear_substeps(C, gamma, power, dz, z[-1] - z[0])
     h = dz / substeps
 
     betas, vectors = np.linalg.eigh(C)
@@ -332,6 +429,8 @@ def propagate_nonlinear(
         a *= np.exp(-1j * gamma * h * np.abs(a) ** 2)
         a = half @ a
         out[:, k] = a
+        if progress and k % 16 == 0:
+            progress(k / (len(z) - 1))
     return out
 
 

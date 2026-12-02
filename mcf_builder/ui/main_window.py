@@ -18,15 +18,13 @@ from ..history import History
 from ..model import DesignMode, FiberDesign
 from . import theme
 from .canvas import DesignCanvas
-from .core_table import CoreTableWindow
 from .dialogs import SHORTCUTS, LatticeDialog
-from .matrix_window import MatrixWindow
 from .panels import PropertiesPanel
-from .propagation_window import PropagationWindow
 from .selection import Selection
-from .supermode_window import SupermodeWindow
-from .sweep_window import SweepWindow
 from .widgets import Tooltip, is_typing
+
+# Analysis windows are imported when first opened: the editor starts faster.
+NOTIFY_DELAY_MS = 150  # analysis windows update once edits pause this long
 
 FILE_TYPES = [("MCF design", "*.json"), ("All files", "*.*")]
 
@@ -399,8 +397,10 @@ class MainWindow:
         return s.key in self.design.couplings
 
     def _schedule_notify(self) -> None:
-        if self._notify_job is None:
-            self._notify_job = self.root.after(60, self._notify)
+        """Update analysis windows once the edits pause (each new edit restarts the wait)."""
+        if self._notify_job is not None:
+            self.root.after_cancel(self._notify_job)
+        self._notify_job = self.root.after(NOTIFY_DELAY_MS, self._notify)
 
     def _notify(self) -> None:
         self._notify_job = None
@@ -470,7 +470,7 @@ class MainWindow:
 
     def select(self, selection: Selection | None) -> None:
         self.selection = selection
-        self.canvas.redraw()
+        self.canvas.show_overlay()  # the layers below do not depend on the selection
         self.panel.refresh()
 
     def focus_properties(self) -> None:
@@ -678,18 +678,26 @@ class MainWindow:
             raise
 
     def show_matrix(self) -> None:
+        from .matrix_window import MatrixWindow
+
         self._open_window("matrix", MatrixWindow)
 
     def show_supermodes(self) -> None:
+        from .supermode_window import SupermodeWindow
+
         self._open_window("supermodes", SupermodeWindow)
 
     def show_propagation(self) -> None:
+        from .propagation_window import PropagationWindow
+
         self._open_window("propagation", PropagationWindow)
 
     def show_sweep(self) -> None:
         if not self.design.is_geometry:
             self.flash("Sweeps use the physical core model: switch to geometry mode first.")
             return
+        from .sweep_window import SweepWindow
+
         self._open_window("sweep", SweepWindow)
 
     def show_core_table(self) -> None:
@@ -697,6 +705,8 @@ class MainWindow:
         if window is not None and window.winfo_exists():
             window.lift()
             return
+        from .core_table import CoreTableWindow
+
         self.windows["core_table"] = CoreTableWindow(self)
 
     def analysis_changed(self) -> None:

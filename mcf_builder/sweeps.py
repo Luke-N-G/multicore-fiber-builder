@@ -8,10 +8,9 @@ and, for wavelength sweeps, the supermode group delays.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
-from scipy.optimize import brentq
 
 from . import physics
 from .model import FiberDesign
@@ -90,9 +89,22 @@ def apply_value(design: FiberDesign, parameter: str, value: float) -> None:
 
 
 def matrix_at(design: FiberDesign, parameter: str, value: float) -> np.ndarray:
-    trial = design.copy()
-    apply_value(trial, parameter, value)
-    return physics.coupling_matrix(trial)
+    """Coupling matrix with `parameter` set to `value` (the design is not changed)."""
+    positions, cores, settings = design.positions(), design.cores, design.geometry
+    if parameter == "wavelength":
+        settings = replace(settings, wavelength_um=value)
+    elif parameter == "n_cladding":
+        settings = replace(settings, n_cladding=value)
+    elif parameter == "pitch":
+        centre = positions.mean(axis=0)
+        positions = centre + (positions - centre) * (value / current_value(design, "pitch"))
+    elif parameter == "radius":
+        cores = [replace(c, radius_um=value) for c in cores]
+    elif parameter == "n_core":
+        cores = [replace(c, n_core=value) for c in cores]
+    else:
+        raise ValueError(f"Unknown sweep parameter {parameter!r}")
+    return physics.geometry_matrix(positions, cores, settings)
 
 
 def strongest_coupling(C: np.ndarray) -> float:
@@ -131,13 +143,19 @@ class SweepResult:
         }[key]
 
 
-def sweep(design: FiberDesign, parameter: str, values: np.ndarray) -> SweepResult:
-    """Raises ValueError if a value makes a core non-guiding."""
+def sweep(design: FiberDesign, parameter: str, values: np.ndarray, progress=None) -> SweepResult:
+    """Raises ValueError if a value makes a core non-guiding.
+
+    `progress(fraction)`, if given, is called after each value and may raise
+    physics.Cancelled.
+    """
     kappa, betas = [], []
-    for value in values:
+    for k, value in enumerate(values):
         C = matrix_at(design, parameter, value)
         kappa.append(strongest_coupling(C))
-        betas.append(physics.supermodes(C).betas)
+        betas.append(np.linalg.eigvalsh(C)[::-1])  # largest first, as physics.supermodes
+        if progress:
+            progress((k + 1) / len(values))
     return SweepResult(parameter, np.asarray(values, float), np.array(kappa), np.array(betas))
 
 
@@ -145,6 +163,7 @@ def find_values(
     design: FiberDesign, parameter: str, output: str, target: float, result: SweepResult
 ) -> list[float]:
     """Parameter values inside the swept range where a scalar output equals `target`."""
+    from scipy.optimize import brentq
 
     def mismatch(value):
         C = matrix_at(design, parameter, value)

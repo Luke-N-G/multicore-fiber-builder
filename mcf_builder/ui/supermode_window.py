@@ -27,6 +27,7 @@ class SupermodeWindow(AnalysisWindow):
         self.page = 0
         self.display = tk.StringVar(self, self.saved_settings().get("display", "circles"))
         self._sampling = {}  # field samplings per resolution, reset when the design changes
+        self._single = None  # (drawing, title) of the circles view, updated in place
 
         top = ttk.Frame(self, padding=(12, 10))
         top.pack(fill="x")
@@ -129,10 +130,15 @@ class SupermodeWindow(AnalysisWindow):
         unit = "1/m, relative to the mean core β" if self.physical_units else "eigenvalue of C"
         self.info.configure(text=f"{n} supermodes  ·  β in {unit}  ·  M0 has the highest β")
 
-        self.listing.delete(*self.listing.get_children())
+        rows = self.listing.get_children()
+        if len(rows) != n:
+            self.listing.delete(*rows)
         for m, beta in enumerate(self.modes.betas):
-            note = "degenerate" if self.modes.degenerate[m] else ""
-            self.listing.insert("", "end", iid=str(m), values=(f"M{m}", f"{beta:.6g}", note))
+            values = (f"M{m}", f"{beta:.6g}", "degenerate" if self.modes.degenerate[m] else "")
+            if len(rows) == n:
+                self.listing.item(str(m), values=values)
+            else:
+                self.listing.insert("", "end", iid=str(m), values=values)
         self.show_mode(self.current)
         self._draw_visible_tab()
 
@@ -156,10 +162,19 @@ class SupermodeWindow(AnalysisWindow):
             self._draw_gallery()
 
     def _draw_single(self) -> None:
+        vector = self.modes.vectors[:, self.current]
+        if not self.show_fields and self._single is not None:
+            drawing, title = self._single
+            if len(drawing.cores.get_offsets()) == len(self.xy):  # same cores: update
+                plotting.relocate(drawing, title.axes, self.xy, self.pairs)
+                plotting.update_field(drawing, vector)
+                title.set_text(self._title(self.current))
+                self.single.draw()
+                return
+        self._single = None
         fig = self.single.figure
         fig.clear()
         ax = fig.add_axes([0.03, 0.03, 0.84 if self.show_fields else 0.94, 0.86])
-        vector = self.modes.vectors[:, self.current]
         if self.show_fields:
             picture = plotting.draw_field_picture(
                 ax, self.design, vector, signed=True, sampling=self._field_sampling(220)
@@ -169,9 +184,11 @@ class SupermodeWindow(AnalysisWindow):
             bar.set_label("Field (normalised)")
             bar.outline.set_visible(False)
         else:
-            plotting.draw_field(ax, self.xy, self.pairs, vector)
+            drawing = plotting.draw_field(ax, self.xy, self.pairs, vector)
             plotting.sign_legend(ax, loc="upper right", bbox_to_anchor=(1.0, 1.12))
-        ax.set_title(self._title(self.current), fontsize=12, pad=12)
+        title = ax.set_title(self._title(self.current), fontsize=12, pad=12)
+        if not self.show_fields:
+            self._single = (drawing, title)
         self.single.draw()
 
     def _draw_gallery(self) -> None:

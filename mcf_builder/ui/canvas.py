@@ -3,8 +3,12 @@
 Drawing is split into layers that can be rebuilt independently:
   couplings – lines (and optional value labels) between cores
   cores     – core markers / circles and their numbers
-  overlay   – selection, hover and the rubber band of the coupling tool
+  overlay   – selection, hover, the selection box and the coupling tool's rubber band
   moving    – the core being dragged, drawn on top of a cached background
+
+The overlay and moving layers are "animated": a full draw leaves them out and
+caches the result, then they are painted on top of that cache ("blitting").
+Hovering and selecting therefore never redraw the whole design.
 """
 
 from __future__ import annotations
@@ -48,6 +52,7 @@ class DesignCanvas(ttk.Frame):
         self.layers: dict[str, list] = {"couplings": [], "cores": [], "overlay": [], "moving": []}
         self._mode_drawn = None
         self._background = None  # canvas snapshot used while dragging
+        self._overlay_background = None  # canvas without the overlay, after a full draw
 
         self._drag = None  # dict while cores are being dragged
         self._box = None  # dict while a selection box is being drawn
@@ -64,6 +69,7 @@ class DesignCanvas(ttk.Frame):
             ("motion_notify_event", self._on_motion),
             ("scroll_event", self._on_scroll),
             ("figure_leave_event", self._on_leave),
+            ("draw_event", self._on_full_draw),
         ):
             self.canvas.mpl_connect(name, handler)
         self.widget.bind("<KeyPress-space>", lambda e: self._set_space(True))
@@ -82,7 +88,32 @@ class DesignCanvas(ttk.Frame):
         self._draw_couplings()
         self._draw_cores()
         self._draw_overlay()
+        self.request_draw()
+
+    def request_draw(self) -> None:
+        """Full redraw at the next idle moment (the overlay is painted after it)."""
+        self._overlay_background = None
         self.canvas.draw_idle()
+
+    def show_overlay(self) -> None:
+        """Rebuild the overlay (selection, hover…) and paint it without a full redraw."""
+        self._draw_overlay()
+        self._paint_overlay()
+
+    def _on_full_draw(self, _event) -> None:
+        if self._drag is not None:
+            return  # the drag keeps its own background
+        self._overlay_background = self.canvas.copy_from_bbox(self.figure.bbox)
+        self._paint_overlay()
+
+    def _paint_overlay(self) -> None:
+        if self._overlay_background is None:
+            self.canvas.draw_idle()  # paints the overlay when it is done
+            return
+        self.canvas.restore_region(self._overlay_background)
+        for artist in self.layers["overlay"]:
+            self.ax.draw_artist(artist)
+        self.canvas.blit(self.figure.bbox)
 
     def fit_view(self) -> None:
         xy = self.design.positions()
@@ -105,14 +136,11 @@ class DesignCanvas(ttk.Frame):
     def cancel_pending(self) -> None:
         if self.pending_core is not None:
             self.pending_core = None
-            self._draw_overlay()
-            self.canvas.draw_idle()
+            self.show_overlay()
 
     def export(self, path: str) -> None:
-        hover, self._hover = self._hover, None
-        self._draw_overlay()
+        """Save the design as a picture (without selection or hover highlights)."""
         self.figure.savefig(path)
-        self._hover = hover
 
     # ── Axes styling ─────────────────────────────────────────────────────────
 
@@ -147,7 +175,7 @@ class DesignCanvas(ttk.Frame):
             length=0 if not show_labels else 3.5, labelbottom=show_labels, labelleft=show_labels
         )
         ax.grid(snap or self.design.is_geometry)
-        self.canvas.draw_idle()
+        self.request_draw()
 
     def snap_step(self) -> float:
         return self.design.pitch / 2
@@ -264,19 +292,10 @@ class DesignCanvas(ttk.Frame):
                 )
             ]
         if self.app.view.show_labels.get() and self.design.n_cores <= MAX_CORE_LABELS:
-            for i, (x, y) in zip(indices, xy):
-                text = self.ax.text(
-                    x,
-                    y,
-                    str(i),
-                    ha="center",
-                    va="center",
-                    fontsize=8.5,
-                    color="white",
-                    fontweight="bold",
-                    zorder=4,
-                )
-                artists.append(text)
+            labels = plotting.number_labels(
+                self.ax, xy, indices, facecolors="white", linewidths=0, zorder=4
+            )
+            artists.append(labels)
         return artists
 
     def _geometry_cores(self, indices: list[int], xy: np.ndarray) -> list:
@@ -334,6 +353,10 @@ class DesignCanvas(ttk.Frame):
                 ls=(0, (4, 3)),
                 zorder=2,
             )
+        if self._box is not None and self._box["rect"] is not None:
+            artists.append(self._box["rect"])
+        for artist in artists:
+            artist.set_animated(True)
         self.layers["overlay"] = artists
 
     def _highlight(self, selection: Selection, color: str, width: float) -> list:
@@ -382,6 +405,7 @@ class DesignCanvas(ttk.Frame):
         self._draw_cores(exclude=moving)
         self._clear("overlay")
         self._hover = None
+        self._overlay_background = None
         self.canvas.draw()
         self._background = self.canvas.copy_from_bbox(self.ax.bbox)
 
@@ -552,9 +576,10 @@ class DesignCanvas(ttk.Frame):
                 zorder=6,
             )
             self.ax.add_patch(box["rect"])
+            self._draw_overlay()  # the box is part of the overlay
         (x0, y0), x1, y1 = box["start"], event.xdata, event.ydata
         box["rect"].set_bounds(min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0))
-        self.canvas.draw_idle()
+        self._paint_overlay()
 
     def _end_box(self) -> None:
         box, self._box = self._box, None
@@ -563,6 +588,8 @@ class DesignCanvas(ttk.Frame):
                 self.app.select(None)
             return
         x, y, w, h = box["rect"].get_bbox().bounds
+        if box["rect"] in self.layers["overlay"]:
+            self.layers["overlay"].remove(box["rect"])
         box["rect"].remove()
         xy = self.design.positions()
         inside = np.flatnonzero(
@@ -604,8 +631,7 @@ class DesignCanvas(ttk.Frame):
         if hover != self._hover or self.pending_core is not None:
             self._hover = hover
             self.widget.configure(cursor="hand2" if hover else self._tool_cursor())
-            self._draw_overlay()
-            self.canvas.draw_idle()
+            self.show_overlay()
 
     def _on_release(self, event) -> None:
         if self._pan is not None:
@@ -625,8 +651,7 @@ class DesignCanvas(ttk.Frame):
         self._cursor = None
         if self._hover is not None:
             self._hover = None
-            self._draw_overlay()
-            self.canvas.draw_idle()
+            self.show_overlay()
         self.app.show_position(None, None)
 
     def _on_scroll(self, event) -> None:
@@ -663,7 +688,7 @@ class DesignCanvas(ttk.Frame):
         dy = (event.y - pan["y"]) * (y1 - y0) / bbox.height
         self.ax.set_xlim(x0 - dx, x1 - dx)
         self.ax.set_ylim(y0 - dy, y1 - dy)
-        self.canvas.draw_idle()
+        self.request_draw()
 
     def _tool_cursor(self) -> str:
         return {"core": "crosshair", "coupling": "tcross", "delete": "X_cursor"}.get(

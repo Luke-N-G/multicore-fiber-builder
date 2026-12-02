@@ -72,7 +72,11 @@ class CoreTableWindow(AnalysisWindow):
         self.refresh()
 
     def _design_changed(self) -> None:
-        if self.winfo_exists():
+        if not self.winfo_exists():
+            return
+        if self.state() in ("iconic", "withdrawn"):
+            self._stale = True
+        else:
             self.refresh()  # unlike analysis windows, stay open for an empty design
 
     def refresh(self) -> None:

@@ -23,7 +23,7 @@ class MatrixWindow(AnalysisWindow):
         ttk.Button(top, text="Export CSV…", command=self.export_csv).pack(side="right")
         ttk.Button(top, text="Copy", command=self.copy).pack(side="right", padx=6)
 
-        tabs = ttk.Notebook(self)
+        self.tabs = tabs = ttk.Notebook(self)
         tabs.pack(fill="both", expand=True, padx=12)
         self.heatmap = FigurePanel(tabs, figsize=(6, 5), layout="constrained")
         tabs.add(self.heatmap, text="Heatmap")
@@ -46,6 +46,9 @@ class MatrixWindow(AnalysisWindow):
         self.live_note(bottom).pack(side="right")
 
         self.heatmap.canvas.mpl_connect("motion_notify_event", self._on_hover)
+        self.image = None  # heatmap artists, updated in place while the size is unchanged
+        self._stale_tabs = set()
+        tabs.bind("<<NotebookTabChanged>>", lambda e: self._draw_visible_tab())
         self.refresh()
 
     @property
@@ -61,14 +64,28 @@ class MatrixWindow(AnalysisWindow):
             else "symmetric, zero diagonal"
         )
         self.info.configure(text=f"{n} × {n} coupling matrix  ·  {note}")
-        self._draw_heatmap()
-        self._fill_table()
+        self._stale_tabs = {0, 1}
+        self._draw_visible_tab()
+
+    def _draw_visible_tab(self) -> None:
+        """Only the shown tab is updated; the other one when it is opened."""
+        tab = self.tabs.index("current")
+        if tab in self._stale_tabs:
+            self._stale_tabs.discard(tab)
+            (self._draw_heatmap if tab == 0 else self._fill_table)()
 
     def _draw_heatmap(self) -> None:
+        limit = max(np.abs(self.C).max(), 1e-300)
+        label = "κ (1/m)" if self.physical_units else "Coupling"
+        if self.image is not None and self.image.get_array().shape == self.C.shape:
+            self.image.set_data(self.C)
+            self.image.set_clim(-limit, limit)  # the colour bar follows
+            self.colorbar.set_label(label)
+            self.heatmap.draw()
+            return
         fig = self.heatmap.figure
         fig.clear()
         ax = fig.add_subplot()
-        limit = max(np.abs(self.C).max(), 1e-300)
         image = ax.imshow(
             self.C, cmap=plotting.DIVERGING_CMAP, vmin=-limit, vmax=limit, interpolation="nearest"
         )
@@ -83,13 +100,18 @@ class MatrixWindow(AnalysisWindow):
         for spine in ax.spines.values():
             spine.set_visible(False)
         bar = fig.colorbar(image, ax=ax, shrink=0.85)
-        bar.set_label("κ (1/m)" if self.physical_units else "Coupling")
+        bar.set_label(label)
         bar.outline.set_visible(False)
-        self.ax = ax
+        self.ax, self.image, self.colorbar = ax, image, bar
         self.heatmap.draw()
 
     def _fill_table(self) -> None:
         n = len(self.C)
+        rows = self.table.get_children()
+        if len(rows) == n:  # same size: change the values only
+            for i, (iid, row) in enumerate(zip(rows, self.C)):
+                self.table.item(iid, values=[i] + [f"{v:.5g}" for v in row])
+            return
         columns = ["core"] + [str(j) for j in range(n)]
         self.table.configure(columns=columns)
         self.table.heading("core", text="")

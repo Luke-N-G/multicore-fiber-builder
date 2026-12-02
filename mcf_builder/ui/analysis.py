@@ -22,6 +22,8 @@ class AnalysisWindow(tk.Toplevel):
         self.minsize(640, 420)
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.bind("<Escape>", lambda e: self.close())
+        self._stale = False  # the design changed while the window was minimised
+        self.bind("<Map>", self._on_map, add="+")
         app.subscribe(self._design_changed)
 
     @property
@@ -39,7 +41,15 @@ class AnalysisWindow(tk.Toplevel):
         if self.design.n_cores == 0:
             self.close()
             return
+        if self.state() in ("iconic", "withdrawn"):
+            self._stale = True  # refreshed when shown again
+            return
         self.refresh()
+
+    def _on_map(self, event) -> None:
+        if event.widget is self and self._stale:
+            self._stale = False
+            self.refresh()
 
     def refresh(self) -> None:
         raise NotImplementedError

@@ -128,7 +128,9 @@ The model is the coupled nonlinear Schrödinger equation, in the frequency domai
 
 dã/dz = −i (C + C1 Ω + β2/2 Ω²) ã − i γ FFT(|a|² a),
 
-solved with a split-step method (exact per frequency for the linear part). The tests check it against a fundamental soliton, Gaussian dispersive broadening and two-core pulse splitting.
+solved with a split-step Fourier method. The linear part works in the supermode basis, where coupling, group delays and β2 are exact; only the dispersion-induced coupling between supermodes (non-identical cores) is split off. The step size adapts to the current peak power and bandwidth, and memory grows only linearly with the number of time samples, so designs with 100 or more cores fit. The tests check the solver against a fundamental soliton, Gaussian dispersive broadening, two-core pulse splitting and a per-frequency exact reference.
+
+Pulse runs and long Kerr runs are calculated in the background: the window stays usable, shows the progress, and **Cancel** stops the run. Editing the design during a run starts a new one.
 
 ### Kerr nonlinearity
 
@@ -136,7 +138,7 @@ Tick **Kerr nonlinearity** in the propagation window (off by default) and set th
 
 da/dz = −i (C a + γ |a|² a),  with |a|² in watts.
 
-γ is entered in 1/(W·km) in geometry mode (z in metres) and in 1/(W·z unit) in topology mode. The launched field is scaled to the input power, and powers are shown in watts. The equations are solved with a symmetric split-step method that conserves power exactly. The window shows the nonlinear length 1/(γP) and γP/4κ; a value near 1 is the switching power of a two-core coupler.
+γ is entered in 1/(W·km) in geometry mode (z in metres) and in 1/(W·z unit) in topology mode. The launched field is scaled to the input power, and powers are shown in watts. The equations are solved with a symmetric split-step method that conserves power exactly; the step size follows from the nonlinear phase per step and from how strongly the coupling and Kerr steps interact. The window shows the nonlinear length 1/(γP) and γP/4κ; a value near 1 is the switching power of a two-core coupler.
 
 Example designs are in `examples/`.
 
@@ -180,6 +182,8 @@ mcf_builder/
     supermode_window.py supermode browser
     sweep_window.py     parameter sweeps
     propagation_window.py  CW and pulse propagation, animation
+    worker.py           background calculations with progress and cancel
+    errors.py           error dialog and log file
     widgets.py, theme.py, analysis.py, selection.py   small helpers
 tests/                  pytest suite for the model, lattices, physics, pulses and sweeps
 examples/               example designs

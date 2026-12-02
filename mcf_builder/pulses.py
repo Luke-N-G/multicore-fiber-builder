@@ -14,19 +14,28 @@ in the same sign convention as physics.py (fields vary as exp(-i β z)):
 
 β2 < 0 is anomalous dispersion: with γ > 0 it supports solitons (tested).
 Units: T in ps, Ω in rad/ps, C in 1/z-unit, C1 in ps/z-unit, β2 in ps²/z-unit.
+
+Solver: symmetric split-step Fourier method. The linear step exp(-i M h) is
+itself split as exp(-i C1 Ω h/2) · exp(-i (C + β2/2 Ω²) h) · exp(-i C1 Ω h/2);
+each factor is diagonal in a fixed basis (the eigenvectors of C1 and of C), so
+a step costs two FFTs and a few N×N matrix products, with no per-frequency
+matrices. The factors commute when C1 is proportional to C (identical cores),
+and the step size keeps the splitting error small otherwise.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
 
+from . import physics
+
 PULSE_SHAPES = ("Gaussian", "sech")
 # Intensity FWHM in units of the shape's T0.
 FWHM_PER_T0 = {"Gaussian": 2 * np.sqrt(np.log(2)), "sech": 2 * np.log(1 + np.sqrt(2))}
-MAX_MATRIX_ELEMENTS = 4_000_000  # limits memory for the per-frequency step matrices
-MAX_PULSE_STEPS = 20_000
+MAX_PULSE_STEPS = 200_000  # cap on split steps for one propagation
 
 
 def envelope(shape: str, fwhm_ps: float, t_ps: np.ndarray) -> np.ndarray:
@@ -58,27 +67,100 @@ def time_axis(window_ps: float, samples: int) -> np.ndarray:
     return (np.arange(samples) - samples // 2) * (window_ps / samples)
 
 
-def fits_in_memory(n_cores: int, samples: int) -> bool:
-    return 2 * samples * n_cores**2 <= MAX_MATRIX_ELEMENTS
+def spectral_width(a: np.ndarray, omega: np.ndarray) -> float:
+    """Largest |Ω| holding spectral power above 1e-6 of the peak (rad/ps)."""
+    spectrum = np.sum(np.abs(np.fft.fft(a, axis=1)) ** 2, axis=0)
+    significant = spectrum > 1e-6 * spectrum.max() if spectrum.any() else spectrum > 0
+    return float(np.abs(omega[significant]).max()) if significant.any() else 0.0
 
 
-def substeps(C: np.ndarray, gamma: float, peak_power: float, dz: float) -> int:
-    """Split steps per output sample: ≤ 0.01 rad Kerr phase and ≤ 0.1 rad coupling phase each."""
-    betas = np.linalg.eigvalsh(C)
-    coupling_rate = np.ptp(betas) if len(betas) > 1 else 0.0
-    step = min(0.01 / max(abs(gamma) * peak_power, 1e-300), 0.1 / max(coupling_rate, 1e-300))
-    return max(1, int(np.ceil(dz / step)))
+DISPERSIVE_PHASE_PER_STEP = 0.05  # rad, for the split of the dispersion-induced coupling
+
+
+def step_size(
+    C: np.ndarray, gamma: float, peak_power: float, length: float, dispersive_rate: float = 0.0
+) -> float:
+    """Largest split step for a propagation over `length` (inf if one step is exact).
+
+    Kerr: as physics.kerr_step_size. `dispersive_rate` (rad per z-unit) is the
+    phase rate of the dispersion-induced coupling between supermodes at the
+    edge of the pulse spectrum (see _LinearStep); each step keeps it below
+    DISPERSIVE_PHASE_PER_STEP.
+    """
+    step = physics.kerr_step_size(C, gamma, peak_power, length)
+    if dispersive_rate > 0:
+        step = min(step, DISPERSIVE_PHASE_PER_STEP / dispersive_rate)
+    return step
 
 
 @dataclass(frozen=True)
 class PulseResult:
     power: np.ndarray  # (len(z), N, len(t)) float32, |a|² in W
     coherence: np.ndarray  # (len(z), N, N) complex, R_ij = ∫ a_i a_j* dT in pJ
+    steps: int = 0  # split steps taken
+    capped: bool = False  # True if MAX_PULSE_STEPS limited the accuracy
 
     @property
     def energy(self) -> np.ndarray:
         """(N, len(z)) pulse energy in each core, pJ (the diagonal of the coherence)."""
         return np.real(np.diagonal(self.coherence, axis1=1, axis2=2)).T
+
+
+class _LinearStep:
+    """exp(-i M(Ω) h) applied to spectra.
+
+    In the supermode basis V of C, M = Λ + D Ω + R Ω + (β2/2) Ω², with D the
+    diagonal of Vᵀ C1 V (each supermode's group delay) and R the rest (the
+    dispersion-induced coupling between supermodes). Everything but R is
+    diagonal there and exact; R is applied in its own eigenbasis Q,
+    symmetrically split around the rest. Without R (identical cores, or no
+    coupling dispersion) a step of any length is exact.
+    """
+
+    def __init__(self, C, C1, beta2, omega):
+        self.lam, self.V = np.linalg.eigh(C)
+        C1s = self.V.T @ C1 @ self.V
+        self.delay = np.diag(C1s).copy()
+        R = C1s - np.diag(self.delay)
+        self.omega, self.beta2 = omega, beta2
+        self.exact = bool(np.abs(R).max() <= 1e-12 * max(np.abs(C1s).max(), 1e-300))
+        if not self.exact:
+            self.tau, self.Q = np.linalg.eigh(R)
+            self.G = self.V @ self.Q  # R's eigenbasis expressed in the core basis
+        self._phases: dict[float, tuple] = {}
+        self.P1 = self.P2 = None
+
+    @property
+    def coupling_spread(self) -> float:
+        """Spread of R's eigenvalues (ps/z-unit): sets the step size with dispersion."""
+        return 0.0 if self.exact else float(np.ptp(self.tau))
+
+    def set_length(self, h: float) -> None:
+        if h not in self._phases:
+            if len(self._phases) >= 2:
+                self._phases.clear()
+            w = self.omega[None, :]
+            phase = self.lam[:, None] + self.delay[:, None] * w + 0.5 * self.beta2 * w**2
+            P1 = np.exp(-1j * phase * h)
+            P2 = None if self.exact else np.exp(-0.5j * self.tau[:, None] * w * h)
+            self._phases[h] = (P1, P2)
+        self.P1, self.P2 = self._phases[h]
+
+    def __call__(self, a: np.ndarray) -> np.ndarray:
+        spectrum = np.fft.fft(a, axis=1)
+        if self.exact:
+            spectrum = _real_matmul(self.V, _real_matmul(self.V.T, spectrum) * self.P1)
+        else:
+            x = _real_matmul(self.G.T, spectrum) * self.P2
+            x = _real_matmul(self.Q.T, _real_matmul(self.Q, x) * self.P1)
+            spectrum = _real_matmul(self.G, x * self.P2)
+        return np.fft.ifft(spectrum, axis=1)
+
+
+def _real_matmul(M: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """M @ x for real M and complex x, as one real product (half the work of a complex one)."""
+    x = np.ascontiguousarray(x)
+    return (M @ x.view(np.float64)).view(np.complex128)
 
 
 def propagate_pulse(
@@ -90,12 +172,14 @@ def propagate_pulse(
     t: np.ndarray,
     z: np.ndarray,
     steps_per_sample: int | None = None,
+    progress: Callable[[float], None] | None = None,
 ) -> PulseResult:
     """Power |a|² for every z sample, core and time, plus the time-integrated coherence.
 
     `a0` has shape (N, len(t)); `z` must start at 0 and be evenly spaced.
-    Symmetric split-step: the linear part (coupling + dispersion) is solved
-    exactly per frequency, the Kerr part exactly per time sample.
+    The step size adapts between output samples to the current peak power
+    and bandwidth, unless `steps_per_sample` fixes it. `progress(fraction)`
+    is called regularly and may raise physics.Cancelled to stop.
     """
     n, nt = a0.shape
     dt = t[1] - t[0]
@@ -111,33 +195,48 @@ def propagate_pulse(
     store(0, a)
     if len(z) < 2:
         return PulseResult(power, coherence)
+    C, C1 = np.asarray(C, float), np.asarray(C1, float)
     dz = z[1] - z[0]
-    if steps_per_sample is None:
-        peak = float(np.max(np.sum(np.abs(a) ** 2, axis=0)))
-        steps_per_sample = substeps(C, gamma, peak, dz)
-    h = dz / steps_per_sample
+    linear = _LinearStep(C, C1, beta2, omega)
+    budget = max(1, MAX_PULSE_STEPS // (len(z) - 1))
+    total, capped = 0, False
 
-    # M(Ω) for every frequency, diagonalised once: M = V diag(w) Vᵀ.
-    M = C[None] + C1[None] * omega[:, None, None]
-    M = M + 0.5 * beta2 * omega[:, None, None] ** 2 * np.eye(n)[None]
-    w, V = np.linalg.eigh(M)
-
-    def linear_operator(length):  # exp(-i M length), one N×N matrix per frequency
-        return (V * np.exp(-1j * w * length)[:, None, :]) @ V.transpose(0, 2, 1)
-
-    half, full = linear_operator(h / 2), linear_operator(h)
-
-    def linear_step(a, operator):
-        spectrum = np.fft.fft(a, axis=1).T[:, :, None]  # (nt, N, 1)
-        return np.fft.ifft((operator @ spectrum)[:, :, 0].T, axis=1)
-
-    def kerr_step(a):
-        return a * np.exp(-1j * gamma * h * np.abs(a) ** 2)
+    def kerr(a, h):
+        if gamma:
+            a *= np.exp((-1j * gamma * h) * (a.real**2 + a.imag**2))
+        return a
 
     for k in range(1, len(z)):
-        a = linear_step(a, half)
-        for _ in range(steps_per_sample - 1):
-            a = linear_step(kerr_step(a), full)  # two half steps merged
-        a = linear_step(kerr_step(a), half)
+        steps = steps_per_sample or 1
+        if gamma == 0 and linear.exact:
+            steps = 1  # the linear step is exact over any length
+        elif steps_per_sample is None:
+            # Total power per time slice bounds every core's |a|²; 1.2 leaves room
+            # for compression within the interval.
+            peak = 1.2 * float(np.max(np.sum(np.abs(a) ** 2, axis=0)))
+            rate = 0.0
+            if not linear.exact:
+                rate = linear.coupling_spread * 1.2 * spectral_width(a, omega)
+            step = step_size(C, gamma, peak, z[-1] - z[0], rate)
+            steps = max(1, int(np.ceil(dz / step))) if np.isfinite(step) else 1
+            if steps > budget:
+                steps, capped = budget, True
+        h = dz / steps
+        if gamma == 0 and linear.exact:
+            linear.set_length(dz)
+            a = linear(a)
+        else:  # symmetric split-step, consecutive linear half steps merged
+            linear.set_length(h / 2)
+            a = linear(a)
+            linear.set_length(h)
+            for s in range(steps - 1):
+                a = linear(kerr(a, h))
+                if progress and s % 64 == 63:
+                    progress((k - 1 + s / steps) / (len(z) - 1))
+            linear.set_length(h / 2)
+            a = linear(kerr(a, h))
+        total += steps
         store(k, a)
-    return PulseResult(power, coherence)
+        if progress:
+            progress(k / (len(z) - 1))
+    return PulseResult(power, coherence, total, capped)

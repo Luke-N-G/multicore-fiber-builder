@@ -12,13 +12,17 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from functools import lru_cache
 
 import matplotlib as mpl
 import numpy as np
 from matplotlib import font_manager, patheffects
-from matplotlib.collections import EllipseCollection, LineCollection
+from matplotlib.collections import EllipseCollection, LineCollection, PathCollection
 from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.lines import Line2D
+from matplotlib.path import Path
+from matplotlib.textpath import TextPath
+from matplotlib.transforms import Affine2D
 
 from . import physics
 
@@ -162,6 +166,33 @@ def label_cores(ax, xy: np.ndarray, *, size: float = 8, color: str = TEXT) -> li
     ]
 
 
+@lru_cache(maxsize=4096)
+def _number_path(text: str, size: float, family: tuple) -> Path:
+    """Outline of `text` in bold, centred on the origin, in points."""
+    font = font_manager.FontProperties(family=list(family), weight="bold")
+    path = TextPath((0, 0), text, size=size, prop=font)
+    (x0, y0), (x1, y1) = path.vertices.min(axis=0), path.vertices.max(axis=0)
+    return path.transformed(Affine2D().translate(-(x0 + x1) / 2, -(y0 + y1) / 2))
+
+
+def number_labels(ax, xy: np.ndarray, numbers, *, size: float = 8.5, **style) -> PathCollection:
+    """Many short numbers drawn as one collection of glyph outlines, centred on `xy`.
+
+    Much faster to draw than one Text per number (hundreds of cores), and the
+    numbers keep their size in points when zooming.
+    """
+    family = tuple(np.atleast_1d(mpl.rcParams["font.family"]))
+    labels = PathCollection(
+        [_number_path(str(n), size, family) for n in numbers],
+        offsets=xy,
+        offset_transform=ax.transData,
+        transform=Affine2D().scale(1 / 72) + ax.figure.dpi_scale_trans,  # points
+        **style,
+    )
+    ax.add_collection(labels, autolim=False)
+    return labels
+
+
 def draw_couplings(ax, xy: np.ndarray, pairs, *, color=COUPLING_FAINT, width=1.5) -> LineCollection:
     segments = [(xy[i], xy[j]) for i, j, *_ in pairs]
     lines = LineCollection(segments, colors=color, linewidths=width, zorder=1, capstyle="round")
@@ -287,6 +318,19 @@ def draw_power(ax, xy: np.ndarray, pairs, power: np.ndarray, *, outline=None) ->
     clean_axes(ax)
     frame(ax, xy, pad=1.1 * max_radius)
     return drawing
+
+
+def relocate(drawing: FieldDrawing, ax, xy: np.ndarray, pairs) -> None:
+    """Move an existing field or power drawing to new core positions and couplings.
+
+    The number of cores must be unchanged; call update_field / update_power after.
+    """
+    drawing.max_radius = 0.45 * nearest_spacing(xy)
+    drawing.cores.set_offsets(xy)
+    drawing.couplings.set_segments([(xy[i], xy[j]) for i, j, *_ in pairs])
+    for label, position in zip(drawing.labels, xy):
+        label.set_position(position)
+    frame(ax, xy, pad=1.1 * drawing.max_radius)
 
 
 def update_power(drawing: FieldDrawing, power: np.ndarray) -> None:

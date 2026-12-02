@@ -36,6 +36,7 @@ from .widgets import (
     positive,
     set_enabled,
 )
+from .worker import Worker
 
 SPEEDS = {"¼×": 0.25, "½×": 0.5, "1×": 1.0, "2×": 2.0, "4×": 4.0}
 FPS = 30
@@ -44,6 +45,7 @@ MAX_COLOURED = len(plotting.SERIES)
 LOG_FLOOR_DB = -40  # lowest power shown on the logarithmic heatmap scale
 MAX_STORED_PULSE_VALUES = 25_000_000  # z samples × cores × time samples kept in memory
 FIELD_PIXELS = 160
+QUICK_KERR_STEPS = 20_000  # Kerr CW runs with fewer split steps run without a thread
 
 # Per-length coefficients are entered per kilometre in geometry mode (the usual
 # fibre units) and per length unit in topology mode; the solver needs them per
@@ -104,6 +106,12 @@ class PropagationWindow(AnalysisWindow):
         self._background = None  # cached figure without the animated artists
         self._animated: list = []
         self._sampling = None  # field-picture sampling for the current design
+        self.worker = Worker(self)
+        # True while the shown result belongs to an earlier design (a new one is
+        # being calculated): the plot is then left as it is, without interaction.
+        self._outdated = True
+        self._run_start = 0.0
+        self._drawn_layout = None  # what the current artists show; see _layout()
 
         self.columnconfigure(1, weight=1)
         self.rowconfigure(0, weight=1)
@@ -391,6 +399,8 @@ class PropagationWindow(AnalysisWindow):
             bar, text="▶  Play", style=theme.ACCENT, command=self.toggle_play
         )
         self.play_button.pack(side="left")
+        # "Cancel" while a long calculation runs; "Calculate" after cancelling.
+        self.action_button = ttk.Button(bar, width=10)
         self.slider = ttk.Scale(bar, from_=0, to=1, command=self._on_slider)
         self.slider.pack(side="left", fill="x", expand=True, padx=10)
         self.z_label = ttk.Label(bar, width=16)
@@ -483,6 +493,7 @@ class PropagationWindow(AnalysisWindow):
             self._reset_launch()
         if self.auto_length:
             self.length = physics.suggested_length(self.C)
+        self._outdated = True
         self._update_controls()
         self._fill_table()
         self.run()
@@ -515,20 +526,48 @@ class PropagationWindow(AnalysisWindow):
             self._run_job = self.after(80, self.run)
 
     def run(self) -> None:
+        """Recalculate: quick cases at once, slow ones (pulses, long Kerr runs) in a thread."""
         self._run_job = None
         self._update_controls()
-        self.configure(cursor="watch")
+        if self._play_job is not None:
+            self.toggle_play()
+        self._run_start = time.perf_counter()
+        if self.is_pulse:
+            self._run_pulse()
+        else:
+            self._run_cw()
+
+    def _calculate(self, calculation, finish) -> None:
+        """Run `calculation(progress)` in the background, then `finish(result)`."""
+        self.action_button.configure(text="Cancel", command=self.cancel_run)
+        self.action_button.pack(side="left", padx=(8, 0), after=self.play_button)
         self.z_label.configure(text="Calculating…")
-        self.update_idletasks()
-        start = time.perf_counter()
-        try:
-            if self.is_pulse:
-                self._run_pulse()
-            else:
-                self._run_cw()
-        finally:
-            self.configure(cursor="")
-        elapsed = time.perf_counter() - start
+        self.worker.start(calculation, finish, on_progress=self._show_progress)
+
+    def _show_progress(self, fraction: float) -> None:
+        self.z_label.configure(text=f"Calculating… {100 * fraction:.0f}%")
+
+    def cancel_run(self) -> None:
+        self.worker.cancel()
+        self.action_button.configure(text="Calculate", command=self.run)
+        self.z_label.configure(text="Cancelled")
+        if self._outdated:  # the plot shows an earlier design: clear it
+            self._animated, self._drawn_layout = [], None
+            self.plot.figure.clear()
+            self.plot.figure.text(
+                0.5,
+                0.5,
+                "Calculation cancelled. Press Calculate to run it.",
+                ha="center",
+                va="center",
+                color=plotting.TEXT_SECONDARY,
+            )
+            self.plot.draw()
+
+    def _finish_run(self) -> None:
+        self._outdated = False
+        self.action_button.pack_forget()
+        elapsed = time.perf_counter() - self._run_start
         if elapsed > 1:
             self.app.flash(f"Propagation calculated in {elapsed:.1f} s.")
         self.frame = min(self.frame, len(self.z) - 1)
@@ -537,29 +576,39 @@ class PropagationWindow(AnalysisWindow):
         self._redraw()
 
     def _run_cw(self) -> None:
-        self.result_kind = "cw"
-        self.z = np.linspace(0, self.length, self.samples["cw"])
+        z = np.linspace(0, self.length, self.samples["cw"])
         a0 = self.launch_field()
-        if self.nonlinear.get():
-            self.amplitudes = self._propagate_nonlinear(a0)
-        else:
-            self.amplitudes = physics.propagate(self.C, a0, self.z)
-        self.power = np.abs(self.amplitudes) ** 2
 
-    def _propagate_nonlinear(self, a0: np.ndarray) -> np.ndarray:
-        dz = self.z[1] - self.z[0] if len(self.z) > 1 else 0.0
-        substeps = physics.nonlinear_substeps(self.C, self.gamma_per_z, self.power_w, dz)
-        affordable = max(1, physics.MAX_NONLINEAR_STEPS // max(len(self.z) - 1, 1))
+        def finish(amplitudes):
+            self.result_kind, self.z = "cw", z
+            self.amplitudes, self.power = amplitudes, np.abs(amplitudes) ** 2
+            self._finish_run()
+
+        if not self.nonlinear.get():
+            self.worker.cancel()
+            finish(physics.propagate(self.C, a0, z))
+            return
+        dz = z[1] - z[0] if len(z) > 1 else 0.0
+        substeps = physics.nonlinear_substeps(self.C, self.gamma_per_z, self.power_w, dz, z[-1])
+        affordable = max(1, physics.MAX_NONLINEAR_STEPS // max(len(z) - 1, 1))
         if substeps > affordable:
             substeps = affordable
             self.app.flash_error(
                 "Very strong nonlinearity for this length: results may be inaccurate. "
                 "Shorten the length or lower the power."
             )
-        return physics.propagate_nonlinear(self.C, a0, self.z, self.gamma_per_z, substeps)
+        C, gamma = self.C.copy(), self.gamma_per_z
+
+        def calculation(progress=None):
+            return physics.propagate_nonlinear(C, a0, z, gamma, substeps, progress)
+
+        if substeps * (len(z) - 1) * max(1, self.n / 20) ** 2 <= QUICK_KERR_STEPS:
+            self.worker.cancel()
+            finish(calculation())
+        else:
+            self._calculate(calculation, finish)
 
     def _run_pulse(self) -> None:
-        self.result_kind = "pulse"
         C1 = (
             physics.coupling_dispersion(self.design)
             if self.coupling_dispersion.get() and self.physical_units
@@ -570,31 +619,33 @@ class PropagationWindow(AnalysisWindow):
                 self.fwhm, self.beta2_per_z, self.length, C1
             )
         nt = self.time_samples
-        if not pulses.fits_in_memory(self.n, nt):
-            nt = 2 ** int(np.log2(pulses.MAX_MATRIX_ELEMENTS / (2 * self.n**2)))
-            self.app.flash_error(f"Reduced to {nt} time samples to fit in memory.")
         nz = min(self.samples["pulse"], max(2, MAX_STORED_PULSE_VALUES // (self.n * nt)))
         if nz < self.samples["pulse"]:
             self.app.flash_error(f"Reduced to {nz} z samples to fit in memory.")
-        self.t = pulses.time_axis(self.window_ps, nt)
-        self.z = np.linspace(0, self.length, nz)
-        a0 = self.launch_field()[:, None] * pulses.envelope(self.shape.get(), self.fwhm, self.t)
+        t = pulses.time_axis(self.window_ps, nt)
+        z = np.linspace(0, self.length, nz)
+        a0 = self.launch_field()[:, None] * pulses.envelope(self.shape.get(), self.fwhm, t)
         gamma = self.gamma_per_z if self.nonlinear.get() else 0.0
-        dz = self.z[1] - self.z[0]
-        steps = pulses.substeps(self.C, gamma, self.power_w, dz)
-        affordable = max(1, pulses.MAX_PULSE_STEPS // max(nz - 1, 1))
-        if steps > affordable:
-            steps = affordable
-            self.app.flash_error("Strong nonlinearity for this length: results may be inaccurate.")
-        result = pulses.propagate_pulse(
-            self.C, C1, self.beta2_per_z, gamma, a0, self.t, self.z, steps
-        )
-        self.pulse_power, self.coherence = result.power, result.coherence
-        self.power = result.energy
-        self.pulse_note.configure(
-            text=f"Time window {self.window_ps:.3g} ps, {nt} samples · "
-            f"peak power {self.power_w:g} W · energy {self.power[:, 0].sum():.3g} pJ"
-        )
+        C, beta2 = self.C.copy(), self.beta2_per_z
+        note = f"Time window {self.window_ps:.3g} ps, {nt} samples · peak power {self.power_w:g} W"
+
+        def calculation(progress):
+            return pulses.propagate_pulse(C, C1, beta2, gamma, a0, t, z, progress=progress)
+
+        def finish(result):
+            self.result_kind, self.z, self.t = "pulse", z, t
+            self.pulse_power, self.coherence = result.power, result.coherence
+            self.power = result.energy
+            self.pulse_note.configure(
+                text=f"{note} · energy {self.power[:, 0].sum():.3g} pJ · {result.steps} steps"
+            )
+            if result.capped:
+                self.app.flash_error(
+                    "Strong nonlinearity for this length: results may be inaccurate."
+                )
+            self._finish_run()
+
+        self._calculate(calculation, finish)
 
     # ── Drawing ──────────────────────────────────────────────────────────────
 
@@ -609,7 +660,47 @@ class PropagationWindow(AnalysisWindow):
         self._store()
         self._draw()
 
+    def _layout(self) -> tuple:
+        """Everything that decides which artists exist; data and limits excluded."""
+        return (
+            self.view.get(),
+            self.show_fields,
+            self.result_kind,
+            self.n,
+            tuple(self._line_colours().items()),
+            self.log_scale.get(),
+            self.power_label,
+            self.z_label_text,
+            bool(self.power.any()),
+        )
+
     def _draw(self) -> None:
+        """Show the result: updates the existing artists when possible, else rebuilds."""
+        if self._outdated:  # drawn when the calculation for this design finishes
+            return
+        layout = self._layout()
+        # Field pictures depend on the core geometry (their sampling is reset when
+        # the design changes): those are rebuilt.
+        if layout == self._drawn_layout and not (self.show_fields and self._sampling is None):
+            self._update_artists()
+            return
+        self._drawn_layout = layout
+        self._build_artists()
+
+    def _update_artists(self) -> None:
+        view = self.view.get()
+        if view == "heatmap":
+            self._update_heatmap()
+        elif view == "pulses":
+            self._update_pulses()
+        else:
+            self._update_curves()
+        if not self.show_fields:
+            plotting.relocate(self.cross, self.ax_cross, self.xy, self.pairs)
+        self._background = None
+        self._show_frame()
+
+    def _build_artists(self) -> None:
         fig = self.plot.figure
         fig.clear()
         view = self.view.get()
@@ -657,13 +748,18 @@ class PropagationWindow(AnalysisWindow):
         muted = [
             np.column_stack([self.z, self.power[i]]) for i in range(self.n) if i not in colours
         ]
+        self.curve_muted = None
         if muted:
-            ax.add_collection(
-                LineCollection(muted, colors=plotting.MUTED_SERIES, linewidths=0.8, zorder=1)
+            self.curve_muted = LineCollection(
+                muted, colors=plotting.MUTED_SERIES, linewidths=0.8, zorder=1
             )
-        handles = []
+            ax.add_collection(self.curve_muted)
+        self.curve_lines = {}
         for i, colour in colours.items():
-            handles += ax.plot(self.z, self.power[i], color=colour, lw=1.8, label=f"Core {i}")
+            (self.curve_lines[i],) = ax.plot(
+                self.z, self.power[i], color=colour, lw=1.8, label=f"Core {i}"
+            )
+        handles = list(self.curve_lines.values())
         ax.set_xlim(0, self.length)
         ax.set_ylim(0, 1.05 * peak if self.power.any() else 1)
         ax.set_xlabel(self.z_label_text)
@@ -672,6 +768,21 @@ class PropagationWindow(AnalysisWindow):
         self._legend(ax, handles, bool(muted))
         self.cursor = ax.axvline(0, color=plotting.TEXT, lw=1, ls=(0, (4, 3)), zorder=3)
         self._left_artists = [self.cursor]
+
+    def _update_curves(self) -> None:
+        for i, line in self.curve_lines.items():
+            line.set_data(self.z, self.power[i])
+        if self.curve_muted is not None:
+            self.curve_muted.set_segments(
+                [
+                    np.column_stack([self.z, self.power[i]])
+                    for i in range(self.n)
+                    if i not in self.curve_lines
+                ]
+            )
+        peak = max(self.power.max(), 1e-300)
+        self.ax_power.set_xlim(0, self.length)
+        self.ax_power.set_ylim(0, 1.05 * peak if self.power.any() else 1)
 
     def _legend(self, ax, handles: list, muted: bool) -> None:
         if muted:
@@ -695,13 +806,8 @@ class PropagationWindow(AnalysisWindow):
         not a continuous field.
         """
         ax = self.ax_power
-        peak = max(self.power.max(), 1e-300)
-        if self.log_scale.get():
-            data = 10 * np.log10(np.maximum(self.power / peak, 10 ** (LOG_FLOOR_DB / 10)))
-            limits, label = (LOG_FLOOR_DB, 0), "dB below peak"
-        else:
-            data, limits, label = self.power, (0, peak), self.power_label
-        image = ax.imshow(
+        data, limits, label = self._heatmap_data()
+        self.heat_image = image = ax.imshow(
             data,
             aspect="auto",
             origin="upper",
@@ -711,8 +817,9 @@ class PropagationWindow(AnalysisWindow):
             vmax=limits[1],
         )
         gap = lane_gap(self.n)
+        self.heat_gaps = []
         if gap and self.n > 1:
-            ax.barh(
+            self.heat_gaps = ax.barh(
                 np.arange(self.n - 1) + 0.5,
                 self.length,
                 height=gap,
@@ -743,16 +850,29 @@ class PropagationWindow(AnalysisWindow):
         self.cursor = ax.axvline(0, color=plotting.SELECTION, lw=1.5, zorder=3)
         self._left_artists = [self.cursor]
 
+    def _heatmap_data(self):
+        """(image data, colour limits, colour bar label) for the heatmap."""
+        peak = max(self.power.max(), 1e-300)
+        if self.log_scale.get():
+            data = 10 * np.log10(np.maximum(self.power / peak, 10 ** (LOG_FLOOR_DB / 10)))
+            return data, (LOG_FLOOR_DB, 0), "dB below peak"
+        return self.power, (0, peak), self.power_label
+
+    def _update_heatmap(self) -> None:
+        data, limits, _ = self._heatmap_data()
+        self.heat_image.set_data(data)
+        self.heat_image.set_extent((0, self.length, self.n - 0.5, -0.5))
+        self.heat_image.set_clim(*limits)
+        for bar in self.heat_gaps:
+            bar.set_width(self.length)
+        self.ax_power.set_xlim(0, self.length)
+        self.ax_power.set_ylim(self.n - 0.5, -0.5)
+
     def _draw_pulses(self, colours: dict[int, str]) -> None:
         """Power versus time in every core at the current z (pulse mode)."""
         ax = self.ax_power
         t, p = self.t, self.pulse_power
-        total = p.sum(axis=1).max(axis=0)
-        inside = np.flatnonzero(total > 1e-3 * max(total.max(), 1e-300))
-        t0, t1 = (t[inside[0]], t[inside[-1]]) if inside.size else (t[0], t[-1])
-        margin = 0.05 * (t1 - t0 or 1.0)
-        ax.set_xlim(t0 - margin, t1 + margin)
-        ax.set_ylim(0, 1.05 * max(float(p.max()), 1e-300))
+        self._pulse_limits()
         ax.set_xlabel("Time (ps)")
         ax.set_ylabel("Power (W)")
         ax.grid(axis="y")
@@ -765,6 +885,21 @@ class PropagationWindow(AnalysisWindow):
             (self.pulse_lines[i],) = ax.plot(t, p[0, i], color=colour, lw=1.8, label=f"Core {i}")
         self._legend(ax, list(self.pulse_lines.values()), bool(others))
         self._left_artists = [self.pulse_muted, *self.pulse_lines.values()]
+
+    def _pulse_limits(self) -> None:
+        """Time range where there is light, at any z."""
+        t, p = self.t, self.pulse_power
+        total = p.sum(axis=1).max(axis=0)
+        inside = np.flatnonzero(total > 1e-3 * max(total.max(), 1e-300))
+        t0, t1 = (t[inside[0]], t[inside[-1]]) if inside.size else (t[0], t[-1])
+        margin = 0.05 * (t1 - t0 or 1.0)
+        self.ax_power.set_xlim(t0 - margin, t1 + margin)
+        self.ax_power.set_ylim(0, 1.05 * max(float(p.max()), 1e-300))
+
+    def _update_pulses(self) -> None:
+        for line in self.pulse_lines.values():
+            line.set_xdata(self.t)  # y data is set per frame
+        self._pulse_limits()
 
     def _draw_cross_section(self, colours: dict[int, str]) -> None:
         if self.show_fields:
@@ -802,6 +937,8 @@ class PropagationWindow(AnalysisWindow):
         return self.amplitudes[:, frame]
 
     def _show_frame(self) -> None:
+        if self._outdated or not self._animated:
+            return
         i = self.frame
         if self.show_fields:
             plotting.update_field_picture(self.cross_picture, self._field_values(i))
@@ -900,6 +1037,8 @@ class PropagationWindow(AnalysisWindow):
     # ── Playback ─────────────────────────────────────────────────────────────
 
     def toggle_play(self) -> None:
+        if self._play_job is None and (self._outdated or not self._animated):
+            return
         if self._play_job is not None:
             self.after_cancel(self._play_job)
             self._play_job = None
@@ -922,13 +1061,14 @@ class PropagationWindow(AnalysisWindow):
 
     def _on_slider(self, value) -> None:
         frame = int(round(float(value)))
-        if not self._animated:  # nothing drawn yet
+        if self._outdated or not self._animated:  # nothing (current) drawn yet
             return
         if not self._moving_slider and frame != self.frame:
             self.frame = frame
             self._show_frame()
 
     def close(self) -> None:
+        self.worker.cancel()
         if self._play_job is not None:
             self.after_cancel(self._play_job)
         if self._run_job is not None:
@@ -1076,7 +1216,7 @@ class PropagationWindow(AnalysisWindow):
 
     def _on_plot_click(self, event) -> None:
         """Clicking a core in the cross-section selects / highlights it."""
-        if event.inaxes is not getattr(self, "ax_cross", None) or self.n == 0:
+        if self._outdated or event.inaxes is not getattr(self, "ax_cross", None) or self.n == 0:
             return
         d = np.hypot(self.xy[:, 0] - event.xdata, self.xy[:, 1] - event.ydata)
         core = int(np.argmin(d))
@@ -1097,6 +1237,9 @@ class PropagationWindow(AnalysisWindow):
             self._draw()
 
     def _export_csv(self) -> None:
+        if self._outdated:
+            self.app.flash_error("Wait for the calculation to finish.")
+            return
         name = filedialog.asksaveasfilename(
             parent=self, defaultextension=".csv", filetypes=[("CSV", "*.csv")]
         )
