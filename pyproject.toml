@@ -34,3 +34,4 @@ ignore = ["B905"]  # zip() without strict=
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]  # import mcf_builder from the checkout, also when run as plain `pytest`
