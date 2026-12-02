@@ -362,6 +362,7 @@ class PropagationWindow(AnalysisWindow):
         self.plot.pack(fill="both", expand=True)
         self.plot.canvas.mpl_connect("button_press_event", self._on_plot_click)
         self.plot.canvas.mpl_connect("draw_event", self._on_full_draw)
+        self.plot.canvas.mpl_connect("resize_event", self._on_resize)
 
         view = ttk.Frame(right, padding=(0, 0, 0, 6))
         view.pack(fill="x", side="top", before=self.plot)
@@ -818,7 +819,7 @@ class PropagationWindow(AnalysisWindow):
             cmap=plotting.POWER_CMAP,
             vmin=limits[0],
             vmax=limits[1],
-            interpolation=self._heatmap_interpolation(),
+            interpolation="nearest",  # never blend neighbouring lanes (see _heatmap_data)
         )
         gap = lane_gap(self.n)
         self.heat_gaps = []
@@ -831,6 +832,7 @@ class PropagationWindow(AnalysisWindow):
                 linewidth=0,
                 zorder=2,
             )
+        ax.set_ylim(*self._heatmap_ylim())
         bar = self.plot.figure.colorbar(image, ax=ax, pad=0.015, fraction=0.04)
         bar.set_label(label)
         bar.outline.set_visible(False)
@@ -855,28 +857,44 @@ class PropagationWindow(AnalysisWindow):
         self._left_artists = [self.cursor]
 
     def _heatmap_data(self):
-        """(image data, colour limits, colour bar label) for the heatmap."""
+        """(image data, colour limits, colour bar label) for the heatmap.
+
+        The image is shown with nearest-neighbour pixels so each lane shows only
+        its own core (smoothing filters would blend in the neighbouring lanes,
+        which a log scale makes visible). When there are more z samples than
+        pixels, the power is averaged over z here instead, lane by lane.
+        """
+        power = self.power
+        columns = max(int(self.ax_power.bbox.width), 1)
+        if power.shape[1] > columns:
+            edges = np.linspace(0, power.shape[1], columns + 1).astype(int)
+            power = np.add.reduceat(power, edges[:-1], axis=1) / np.diff(edges)
         peak = max(self.power.max(), 1e-300)
         if self.log_scale.get():
-            data = 10 * np.log10(np.maximum(self.power / peak, 10 ** (LOG_FLOOR_DB / 10)))
+            data = 10 * np.log10(np.maximum(power / peak, 10 ** (LOG_FLOOR_DB / 10)))
             return data, (LOG_FLOOR_DB, 0), "dB below peak"
-        return self.power, (0, peak), self.power_label
+        return power, (0, peak), self.power_label
 
-    def _heatmap_interpolation(self) -> str:
-        """Plain pixels while every z sample gets a pixel (much faster in large windows);
-        smoothing only when samples have to be averaged."""
-        return "nearest" if len(self.z) <= self.ax_power.bbox.width else "antialiased"
+    def _heatmap_ylim(self) -> tuple[float, float]:
+        """Trim the outer lanes by half a gap so every lane has the same height."""
+        half_gap = lane_gap(self.n) / 2 if self.n > 1 else 0.0
+        return self.n - 0.5 - half_gap, -0.5 + half_gap
+
+    def _on_resize(self, _event) -> None:
+        """The cached background has the old size, and the heatmap is binned per pixel."""
+        self._background = None
+        if self.view.get() == "heatmap" and not self._outdated and self._animated:
+            self.heat_image.set_data(self._heatmap_data()[0])
 
     def _update_heatmap(self) -> None:
         data, limits, _ = self._heatmap_data()
         self.heat_image.set_data(data)
-        self.heat_image.set_interpolation(self._heatmap_interpolation())
         self.heat_image.set_extent((0, self.length, self.n - 0.5, -0.5))
         self.heat_image.set_clim(*limits)
         for bar in self.heat_gaps:
             bar.set_width(self.length)
         self.ax_power.set_xlim(0, self.length)
-        self.ax_power.set_ylim(self.n - 0.5, -0.5)
+        self.ax_power.set_ylim(*self._heatmap_ylim())
 
     def _draw_pulses(self, colours: dict[int, str]) -> None:
         """Power versus time in every core at the current z (pulse mode)."""
@@ -974,10 +992,11 @@ class PropagationWindow(AnalysisWindow):
         """After a normal redraw: remember the background, then paint the frame."""
         canvas = self.plot.canvas
         self._background = canvas.copy_from_bbox(self.plot.figure.bbox)
-        self._shown_regions = []
         for artist in self._animated:
             self.plot.figure.draw_artist(artist)
         canvas.blit(self.plot.figure.bbox)
+        # The next frame must also erase what this one painted (e.g. the cursor).
+        self._shown_regions = self._changed_regions() if self._animated else []
 
     def _blit(self) -> None:
         """Paint the animated artists over the cached background.
