@@ -35,7 +35,8 @@ def report(root: tk.Tk, exc_type, exc, tb) -> None:
         f"Matplotlib {matplotlib.__version__}"
     )
     text = f"{header}\n{time.strftime('%Y-%m-%d %H:%M:%S')}\n\n{details}"
-    print(text, file=sys.stderr)
+    if sys.stderr is not None:  # None in a windowed .exe
+        print(text, file=sys.stderr)
     try:
         with open(LOG_FILE, "a", encoding="utf-8") as handle:
             handle.write(text + "\n")

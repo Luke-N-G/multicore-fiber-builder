@@ -1,0 +1,83 @@
+# Builds the Windows executable and attaches it to each published release.
+#
+# - Publishing a release on GitHub starts this workflow; a few minutes later
+#   MCF-Builder-<tag>-windows.exe appears among the release's downloads.
+# - "Run workflow" on the Actions tab builds it without a release; the .exe is
+#   then a downloadable artifact of that run (for testing).
+#
+# The .exe is started once with --self-test before it is published, so a build
+# that does not open (missing files, broken imports) never reaches the release.
+
+name: Windows executable
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write # to attach the .exe to the release
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller pytest
+
+      - name: Run the tests
+        run: pytest -q
+
+      - name: Build the executable
+        run: >
+          pyinstaller --noconfirm --clean --onefile --windowed
+          --name MCF-Builder
+          --icon mcf_builder/ui/icon.ico
+          --add-data "mcf_builder/ui/icon.png:mcf_builder/ui"
+          --add-data "mcf_builder/ui/icon.ico:mcf_builder/ui"
+          --collect-data sv_ttk
+          main.py
+
+      - name: Check that the executable starts
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $run = Start-Process -FilePath dist\MCF-Builder.exe `
+            -ArgumentList "--self-test", "self-test.txt" -Wait -PassThru
+          Get-Content self-test.txt
+          if ($run.ExitCode -ne 0) { exit 1 }
+
+      - name: Name the file after the version
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if [ "$EVENT" = "release" ]; then version="$TAG"; else version="dev-${GITHUB_SHA::7}"; fi
+          mv dist/MCF-Builder.exe "dist/MCF-Builder-$version-windows.exe"
+          echo "EXE=dist/MCF-Builder-$version-windows.exe" >> "$GITHUB_ENV"
+
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" "$EXE" --clobber
+
+      - name: Keep as a download of this run
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
+        with:
+          name: MCF-Builder-windows
+          path: ${{ env.EXE }}

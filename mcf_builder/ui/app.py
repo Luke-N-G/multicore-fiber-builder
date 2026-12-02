@@ -32,7 +32,12 @@ def set_icon(root: tk.Tk) -> None:
         pass  # a missing icon is not worth stopping the program for
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> int:
+    """Run the application; returns the exit code.
+
+    `--self-test [report.txt]` opens every window, then quits (see self_test.py).
+    """
+    argv = sys.argv[1:] if argv is None else argv
     theme.enable_high_dpi()
     root = tk.Tk()
     errors.install(root)
@@ -40,6 +45,12 @@ def main() -> None:
     set_icon(root)
     theme.apply_theme(root)
     plotting.apply_style()
-    MainWindow(root)
+    window = MainWindow(root)
+    test = None
+    if argv and argv[0] == "--self-test":
+        from .self_test import SelfTest
+
+        test = SelfTest(root, window, argv[1] if len(argv) > 1 else None)
     root.deiconify()
     root.mainloop()
+    return test.exit_code if test else 0

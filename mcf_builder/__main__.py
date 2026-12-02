@@ -2,4 +2,4 @@
 
 from .ui.app import main
 
-main()
+raise SystemExit(main())

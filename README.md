@@ -59,9 +59,17 @@ A 1 ps pulse at 500 W launched into the centre core: the Kerr effect keeps most 
 
 ## Installation
 
+### Windows: ready-to-run program
+
+Download `MCF-Builder-<version>-windows.exe` from the [latest release](https://github.com/Luke-N-G/multicore-fiber-builder/releases/latest) and double-click it; nothing else needs to be installed. It takes a few seconds to start, while it unpacks itself.
+
+The program is not signed, so Windows SmartScreen may warn that it comes from an unknown publisher: click **More info → Run anyway**.
+
+### From the source code (any system)
+
 ```bash
-git clone https://github.com/Luke-N-G/mcf-graphical-builder.git
-cd mcf-graphical-builder
+git clone https://github.com/Luke-N-G/multicore-fiber-builder.git
+cd multicore-fiber-builder
 python -m venv .venv
 source .venv/bin/activate   # macOS / Linux
 # .venv\Scripts\activate    # Windows
@@ -82,6 +90,8 @@ python -m mcf_builder
 ```
 
 The previous single-file version is kept as `app.py` for reference.
+
+`python main.py --self-test` opens every window once and closes again (exit code 0 if all went well); the release workflow uses it to check the Windows executable.
 
 ---
 
@@ -184,10 +194,12 @@ mcf_builder/
     propagation_window.py  CW and pulse propagation, animation
     worker.py           background calculations with progress and cancel
     errors.py           error dialog and log file
+    self_test.py        start-up check (--self-test)
     widgets.py, theme.py, analysis.py, selection.py   small helpers
 tests/                  pytest suite for the model, lattices, physics, pulses and sweeps
 examples/               example designs
 tools/make_icon.py      draws the application icon (mcf_builder/ui/icon.png, icon.ico)
+.github/workflows/windows-exe.yml   builds the Windows .exe for each release
 app.py                  previous single-file version (backup)
 ```
 
